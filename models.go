@@ -1,0 +1,650 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+	"charm.land/ssh"
+)
+
+var usernamePattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{3,20}$`)
+
+func validateUsername(username string) error {
+	if !usernamePattern.MatchString(username) {
+		return errors.New("3-20 characters: letters, numbers, _ or -")
+	}
+	return nil
+}
+
+type windowSized struct {
+	width  int
+	height int
+}
+
+func (w *windowSized) resize(msg tea.WindowSizeMsg) {
+	w.width = msg.Width
+	w.height = msg.Height
+}
+
+func (w windowSized) center(content string) string {
+	if w.width <= 0 || w.height <= 0 {
+		return content
+	}
+	return lipgloss.Place(
+		w.width, w.height,
+		lipgloss.Center, lipgloss.Center,
+		content,
+	)
+}
+
+type cursorBlinkMsg struct{}
+
+func blinkCmd() tea.Cmd {
+	return tea.Tick(530*time.Millisecond, func(time.Time) tea.Msg {
+		return cursorBlinkMsg{}
+	})
+}
+
+func renderView(content string) tea.View {
+	v := tea.NewView(content)
+	v.AltScreen = true
+	return v
+}
+
+//
+// Error screen
+//
+
+type errorModel struct {
+	windowSized
+	msg string
+}
+
+func (m errorModel) Init() tea.Cmd { return nil }
+
+func (m errorModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.resize(msg)
+		return m, nil
+	case tea.KeyPressMsg:
+		switch msg.String() {
+		case "ctrl+c", "q", "enter":
+			return m, tea.Quit
+		}
+	}
+	return m, nil
+}
+
+func (m errorModel) View() tea.View {
+	var b strings.Builder
+	b.WriteString(errorStyle.Render("✗ " + m.msg))
+	b.WriteString("\n\n")
+	b.WriteString(keyHints("q", "quit"))
+	return renderView(m.center(b.String()))
+}
+
+//
+// Onboarding
+//
+
+type onboardingModel struct {
+	windowSized
+	store         *Store
+	session       ssh.Session
+	fingerprint   string
+	publicKey     string
+	username      string
+	errMsg        string
+	cursorVisible bool
+}
+
+func newOnboardingModel(
+	store *Store,
+	fingerprint string,
+	publicKey string,
+	sess ssh.Session,
+) *onboardingModel {
+	return &onboardingModel{
+		store:         store,
+		session:       sess,
+		fingerprint:   fingerprint,
+		publicKey:     publicKey,
+		cursorVisible: true,
+	}
+}
+
+func (m *onboardingModel) Init() tea.Cmd { return blinkCmd() }
+
+func (m *onboardingModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.resize(msg)
+		return m, nil
+	case cursorBlinkMsg:
+		m.cursorVisible = !m.cursorVisible
+		return m, blinkCmd()
+	case tea.KeyPressMsg:
+		return m.handleKey(msg)
+	}
+	return m, nil
+}
+
+func (m *onboardingModel) handleKey(key tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch key.String() {
+	case "ctrl+c", "esc":
+		return m, tea.Quit
+
+	case "enter":
+		username := strings.TrimSpace(m.username)
+		if err := validateUsername(username); err != nil {
+			m.errMsg = err.Error()
+			return m, nil
+		}
+		user, err := m.store.CreateUser(
+			context.Background(),
+			m.fingerprint,
+			m.publicKey,
+			username,
+		)
+		if err != nil {
+			if errors.Is(err, ErrUsernameTaken) {
+				m.errMsg = "That username is already taken"
+			} else {
+				m.errMsg = "Could not create account"
+			}
+			return m, nil
+		}
+		return newMenuModel(m.store, user, m.session), nil
+
+	case "backspace", "ctrl+h":
+		if len(m.username) > 0 {
+			m.username = m.username[:len(m.username)-1]
+			m.errMsg = ""
+		}
+
+	default:
+		if key.Text != "" && len(m.username) < 20 {
+			m.username += key.Text
+			m.errMsg = ""
+		}
+	}
+	return m, nil
+}
+
+func (m *onboardingModel) View() tea.View {
+	var b strings.Builder
+
+	b.WriteString(renderBanner())
+	b.WriteString("\n")
+	b.WriteString(bannerSubtitleStyle.Render("  games · high scores · terminal vibes"))
+	b.WriteString("\n\n")
+	b.WriteString(divider())
+	b.WriteString("\n\n")
+
+	b.WriteString(headingStyle.Render("Welcome, traveler"))
+	b.WriteString("\n\n")
+	b.WriteString(subheadingStyle.Render("This SSH key isn't registered yet."))
+	b.WriteString("\n")
+	b.WriteString(subheadingStyle.Render("Pick a display name — it doesn't need to match your SSH login."))
+	b.WriteString("\n\n")
+
+	boxStyle := inputBoxStyle
+	if m.errMsg != "" {
+		boxStyle = inputBoxErrorStyle
+	}
+
+	input := ""
+	if m.username == "" {
+		input = placeholderStyle.Render("choose a username")
+	} else {
+		input = m.username
+	}
+
+	cur := " "
+	if m.cursorVisible {
+		cur = cursorStyle.Render("▌")
+	}
+
+	b.WriteString(boxStyle.Render(input + cur))
+
+	if m.errMsg != "" {
+		b.WriteString("\n")
+		b.WriteString(errorStyle.Render("✗ " + m.errMsg))
+	}
+
+	b.WriteString("\n\n")
+	b.WriteString(keyHints("enter", "create account", "ctrl+c", "quit"))
+
+	return renderView(m.center(b.String()))
+}
+
+//
+// Main menu
+//
+
+type menuItemKind int
+
+const (
+	itemGame menuItemKind = iota
+	itemScores
+	itemRename
+	itemQuit
+)
+
+type menuItem struct {
+	label string
+	kind  menuItemKind
+	slug  string
+}
+
+type menuModel struct {
+	windowSized
+	store     *Store
+	session   ssh.Session
+	user      *User
+	items     []menuItem
+	cursor    int
+	gameCount int
+	notice    string
+}
+
+func newMenuModel(store *Store, user *User, sess ssh.Session) *menuModel {
+	m := &menuModel{store: store, user: user, session: sess}
+	m.reload()
+	return m
+}
+
+func (m *menuModel) reload() {
+	m.items = nil
+	m.gameCount = 0
+	m.notice = ""
+
+	games, err := m.store.ListGames(context.Background())
+	if err != nil {
+		m.notice = "Could not load games"
+	} else {
+		for _, g := range games {
+			m.items = append(m.items, menuItem{
+				label: g.Name,
+				kind:  itemGame,
+				slug:  g.Slug,
+			})
+			m.gameCount++
+		}
+	}
+
+	m.items = append(m.items,
+		menuItem{label: "High Scores", kind: itemScores},
+		menuItem{label: "Change Username", kind: itemRename},
+		menuItem{label: "Quit", kind: itemQuit},
+	)
+
+	if m.cursor >= len(m.items) {
+		m.cursor = len(m.items) - 1
+	}
+}
+
+func (m *menuModel) Init() tea.Cmd { return nil }
+
+func (m *menuModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.resize(msg)
+		return m, nil
+
+	case gameFinishedMsg:
+		if msg.err != nil {
+			m.notice = "Game exited: " + msg.err.Error()
+			return m, nil
+		}
+		if msg.score <= 0 || msg.gameSlug == "" {
+			m.notice = ""
+			return m, nil
+		}
+
+		inserted, rank, serr := m.store.AddScoreIfTop10(
+			context.Background(),
+			m.user.ID,
+			msg.gameSlug,
+			msg.score,
+		)
+		if serr != nil {
+			m.notice = "Could not save score: " + serr.Error()
+			return m, nil
+		}
+		if inserted {
+			m.notice = fmt.Sprintf("New high score: %d points (#%d)", msg.score, rank)
+		} else {
+			m.notice = fmt.Sprintf("Score %d did not make the top 10", msg.score)
+		}
+		return m, nil
+
+	case tea.KeyPressMsg:
+		return m.handleKey(msg)
+	}
+	return m, nil
+}
+
+func (m *menuModel) handleKey(key tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch key.String() {
+	case "ctrl+c", "q":
+		return m, tea.Quit
+
+	case "up", "k":
+		if m.cursor > 0 {
+			m.cursor--
+		}
+
+	case "down", "j":
+		if m.cursor < len(m.items)-1 {
+			m.cursor++
+		}
+
+	case "enter":
+		item := m.items[m.cursor]
+		switch item.kind {
+		case itemGame:
+			return m, m.launchGame(item.slug, item.label)
+
+		case itemScores:
+			return newScoresModel(m.store, m.user, m.session), nil
+
+		case itemRename:
+			return newRenameModel(m.store, m.user, m.session), nil
+
+		case itemQuit:
+			return m, tea.Quit
+		}
+	}
+	return m, nil
+}
+
+func (m *menuModel) View() tea.View {
+	var b strings.Builder
+
+	header := lipgloss.JoinHorizontal(
+		lipgloss.Bottom,
+		renderBanner(),
+		"  ",
+		userBadgeStyle.Render("@"+m.user.Username),
+	)
+	b.WriteString(header)
+	b.WriteString("\n\n")
+	b.WriteString(divider())
+	b.WriteString("\n\n")
+
+	if m.gameCount == 0 {
+		b.WriteString(mutedStyle.Render("No games registered yet."))
+		b.WriteString("\n\n")
+	}
+
+	for i, item := range m.items {
+		if i > 0 && m.items[i-1].kind == itemGame && item.kind != itemGame {
+			b.WriteString("\n")
+		}
+
+		style := menuItemStyle
+		prefix := "  "
+		if i == m.cursor {
+			style = menuItemSelectedStyle
+			prefix = "▸ "
+		}
+
+		b.WriteString(style.Render(prefix + item.label))
+		b.WriteString("\n")
+	}
+
+	if m.notice != "" {
+		b.WriteString("\n")
+		b.WriteString(warningStyle.Render("! " + m.notice))
+		b.WriteString("\n")
+	}
+
+	b.WriteString("\n")
+	b.WriteString(divider())
+	b.WriteString("\n")
+	b.WriteString(keyHints("↑↓", "navigate", "enter", "select", "q", "quit"))
+
+	return renderView(m.center(b.String()))
+}
+
+//
+// High scores
+//
+
+type scoresModel struct {
+	windowSized
+	store   *Store
+	session ssh.Session
+	user    *User
+	rows    []ScoreRow
+	errMsg  string
+}
+
+func newScoresModel(store *Store, user *User, sess ssh.Session) *scoresModel {
+	m := &scoresModel{store: store, user: user, session: sess}
+	rows, err := store.TopScores(context.Background(), 10)
+	if err != nil {
+		m.errMsg = err.Error()
+	} else {
+		m.rows = rows
+	}
+	return m
+}
+
+func (m *scoresModel) Init() tea.Cmd { return nil }
+
+func (m *scoresModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.resize(msg)
+		return m, nil
+	case tea.KeyPressMsg:
+		switch msg.String() {
+		case "ctrl+c":
+			return m, tea.Quit
+		case "esc", "q", "backspace":
+			return newMenuModel(m.store, m.user, m.session), nil
+		}
+	}
+	return m, nil
+}
+
+func (m *scoresModel) View() tea.View {
+	var b strings.Builder
+
+	b.WriteString(headingStyle.Render("High Scores"))
+	b.WriteString("\n\n")
+
+	if m.errMsg != "" {
+		b.WriteString(errorStyle.Render("✗ " + m.errMsg))
+	} else if len(m.rows) == 0 {
+		b.WriteString(mutedStyle.Render("No scores yet. Be the first!"))
+	} else {
+		b.WriteString(tableHeaderStyle.Width(4).Render("#"))
+		b.WriteString(tableHeaderStyle.Width(18).Render("GAME"))
+		b.WriteString(tableHeaderStyle.Width(14).Render("PLAYER"))
+		b.WriteString(tableHeaderStyle.Width(8).Align(lipgloss.Right).Render("SCORE"))
+		b.WriteString("\n")
+		b.WriteString(divider())
+		b.WriteString("\n")
+
+		for i, r := range m.rows {
+			rank := fmt.Sprintf("%d", i+1)
+			rankStyle := rankNormal
+			switch i {
+			case 0:
+				rankStyle = rankGold
+			case 1:
+				rankStyle = rankSilver
+			case 2:
+				rankStyle = rankBronze
+			}
+
+			b.WriteString(lipgloss.NewStyle().Width(4).Render(rankStyle.Render(rank)))
+			b.WriteString(lipgloss.NewStyle().Width(18).Render(r.Game))
+			b.WriteString(lipgloss.NewStyle().Width(14).Render(r.Username))
+			b.WriteString(
+				lipgloss.NewStyle().
+					Width(8).
+					Align(lipgloss.Right).
+					Render(scoreValueStyle.Render(fmt.Sprintf("%d", r.Score))),
+			)
+			b.WriteString("\n")
+		}
+	}
+
+	b.WriteString("\n")
+	b.WriteString(divider())
+	b.WriteString("\n")
+	b.WriteString(keyHints("esc", "back", "ctrl+c", "quit"))
+
+	return renderView(m.center(b.String()))
+}
+
+//
+// Rename username
+//
+
+//
+// Rename username
+//
+
+type renameModel struct {
+	windowSized
+	store         *Store
+	session       ssh.Session
+	user          *User
+	username      string
+	errMsg        string
+	cursorVisible bool
+}
+
+func newRenameModel(store *Store, user *User, sess ssh.Session) *renameModel {
+	return &renameModel{
+		store:         store,
+		session:       sess,
+		user:          user,
+		username:      user.Username,
+		cursorVisible: true,
+	}
+}
+
+func (m *renameModel) Init() tea.Cmd { return blinkCmd() }
+
+func (m *renameModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.resize(msg)
+		return m, nil
+	case cursorBlinkMsg:
+		m.cursorVisible = !m.cursorVisible
+		return m, blinkCmd()
+	case tea.KeyPressMsg:
+		return m.handleKey(msg)
+	}
+	return m, nil
+}
+
+func (m *renameModel) handleKey(key tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch key.String() {
+	case "ctrl+c":
+		return m, tea.Quit
+
+	case "esc":
+		return newMenuModel(m.store, m.user, m.session), nil
+
+	case "enter":
+		username := strings.TrimSpace(m.username)
+		if err := validateUsername(username); err != nil {
+			m.errMsg = err.Error()
+			return m, nil
+		}
+		if err := m.store.UpdateUsername(
+			context.Background(),
+			m.user.ID,
+			username,
+		); err != nil {
+			if errors.Is(err, ErrUsernameTaken) {
+				m.errMsg = "That username is already taken"
+			} else {
+				m.errMsg = "Could not update username"
+			}
+			return m, nil
+		}
+		m.user.Username = username
+		return newMenuModel(m.store, m.user, m.session), nil
+
+	case "backspace", "ctrl+h":
+		if len(m.username) > 0 {
+			m.username = m.username[:len(m.username)-1]
+			m.errMsg = ""
+		}
+
+	default:
+		if key.Text != "" && len(m.username) < 20 {
+			m.username += key.Text
+			m.errMsg = ""
+		}
+	}
+	return m, nil
+}
+
+func (m *renameModel) View() tea.View {
+	var b strings.Builder
+
+	header := lipgloss.JoinHorizontal(
+		lipgloss.Bottom,
+		renderBanner(),
+		"  ",
+		userBadgeStyle.Render("@"+m.user.Username),
+	)
+	b.WriteString(header)
+	b.WriteString("\n\n")
+	b.WriteString(divider())
+	b.WriteString("\n\n")
+
+	b.WriteString(headingStyle.Render("Change Username"))
+	b.WriteString("\n\n")
+
+	fmt.Fprintf(&b, "%s %s\n\n",
+		subheadingStyle.Render("Current:"),
+		m.user.Username,
+	)
+
+	boxStyle := inputBoxStyle
+	if m.errMsg != "" {
+		boxStyle = inputBoxErrorStyle
+	}
+
+	input := m.username
+	if input == "" {
+		input = placeholderStyle.Render("new username")
+	}
+
+	cur := " "
+	if m.cursorVisible {
+		cur = cursorStyle.Render("▌")
+	}
+
+	b.WriteString(subheadingStyle.Render("New:"))
+	b.WriteString("\n")
+	b.WriteString(boxStyle.Render(input + cur))
+
+	if m.errMsg != "" {
+		b.WriteString("\n")
+		b.WriteString(errorStyle.Render("✗ " + m.errMsg))
+	}
+
+	b.WriteString("\n\n")
+	b.WriteString(keyHints("enter", "save", "esc", "cancel", "ctrl+c", "quit"))
+
+	return renderView(m.center(b.String()))
+}
