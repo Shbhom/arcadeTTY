@@ -98,6 +98,19 @@ var (
 	mutedStyle = lipgloss.NewStyle().
 			Foreground(colMuted)
 
+	// Leaderboard tabs
+	tabActiveStyle = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#0F172A")).
+			Background(colPrimary).
+			Bold(true).
+			Padding(0, 2).
+			MarginRight(1)
+
+	tabInactiveStyle = lipgloss.NewStyle().
+				Foreground(colMuted).
+				Padding(0, 2).
+				MarginRight(1)
+
 	// High score table
 	rankGold   = lipgloss.NewStyle().Foreground(colGold).Bold(true)
 	rankSilver = lipgloss.NewStyle().Foreground(colSilver).Bold(true)
@@ -145,4 +158,11 @@ func keyHints(pairs ...string) string {
 		b.WriteString(hintTextStyle.Render(pairs[i+1]))
 	}
 	return b.String()
+}
+
+func renderTab(label string, active bool) string {
+	if active {
+		return tabActiveStyle.Render(label)
+	}
+	return tabInactiveStyle.Render(label)
 }
