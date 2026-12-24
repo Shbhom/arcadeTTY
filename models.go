@@ -27,9 +27,16 @@ type windowSized struct {
 	height int
 }
 
+// resize only accepts valid dimensions. Bubble Tea can send a zero-sized
+// WindowSizeMsg when returning from tea.Exec or during terminal handoff,
+// and blindly assigning that would zero out our centering dimensions.
 func (w *windowSized) resize(msg tea.WindowSizeMsg) {
-	w.width = msg.Width
-	w.height = msg.Height
+	if msg.Width > 0 {
+		w.width = msg.Width
+	}
+	if msg.Height > 0 {
+		w.height = msg.Height
+	}
 }
 
 func (w windowSized) center(content string) string {
@@ -51,6 +58,14 @@ func blinkCmd() tea.Cmd {
 	})
 }
 
+// requestWindowSizeCmd wraps tea.RequestWindowSize (which is a tea.Msg in
+// Bubble Tea v2) into a tea.Cmd so it can be returned from Init/Update.
+func requestWindowSizeCmd() tea.Cmd {
+	return func() tea.Msg {
+		return tea.RequestWindowSize()
+	}
+}
+
 func renderView(content string) tea.View {
 	v := tea.NewView(content)
 	v.AltScreen = true
@@ -66,7 +81,7 @@ type errorModel struct {
 	msg string
 }
 
-func (m errorModel) Init() tea.Cmd { return nil }
+func (m errorModel) Init() tea.Cmd { return requestWindowSizeCmd() }
 
 func (m errorModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
@@ -110,8 +125,14 @@ func newOnboardingModel(
 	fingerprint string,
 	publicKey string,
 	sess ssh.Session,
+	ws ...windowSized,
 ) *onboardingModel {
+	var size windowSized
+	if len(ws) > 0 {
+		size = ws[0]
+	}
 	return &onboardingModel{
+		windowSized:   size,
 		store:         store,
 		session:       sess,
 		fingerprint:   fingerprint,
@@ -120,7 +141,9 @@ func newOnboardingModel(
 	}
 }
 
-func (m *onboardingModel) Init() tea.Cmd { return blinkCmd() }
+func (m *onboardingModel) Init() tea.Cmd {
+	return tea.Batch(blinkCmd(), requestWindowSizeCmd())
+}
 
 func (m *onboardingModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
@@ -161,7 +184,7 @@ func (m *onboardingModel) handleKey(key tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
-		return newMenuModel(m.store, user, m.session), nil
+		return newMenuModel(m.store, user, m.session, m.windowSized), nil
 
 	case "backspace", "ctrl+h":
 		if len(m.username) > 0 {
@@ -255,8 +278,17 @@ type menuModel struct {
 	notice    string
 }
 
-func newMenuModel(store *Store, user *User, sess ssh.Session) *menuModel {
-	m := &menuModel{store: store, user: user, session: sess}
+func newMenuModel(store *Store, user *User, sess ssh.Session, ws ...windowSized) *menuModel {
+	var size windowSized
+	if len(ws) > 0 {
+		size = ws[0]
+	}
+	m := &menuModel{
+		windowSized: size,
+		store:       store,
+		user:        user,
+		session:     sess,
+	}
 	m.reload()
 	return m
 }
@@ -291,7 +323,9 @@ func (m *menuModel) reload() {
 	}
 }
 
-func (m *menuModel) Init() tea.Cmd { return nil }
+func (m *menuModel) Init() tea.Cmd {
+	return requestWindowSizeCmd()
+}
 
 func (m *menuModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
@@ -302,11 +336,11 @@ func (m *menuModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case gameFinishedMsg:
 		if msg.err != nil {
 			m.notice = "Game exited: " + msg.err.Error()
-			return m, nil
+			return m, requestWindowSizeCmd()
 		}
 		if msg.score <= 0 || msg.gameSlug == "" {
 			m.notice = ""
-			return m, nil
+			return m, requestWindowSizeCmd()
 		}
 
 		inserted, rank, serr := m.store.AddScoreIfTop10(
@@ -317,14 +351,14 @@ func (m *menuModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		)
 		if serr != nil {
 			m.notice = "Could not save score: " + serr.Error()
-			return m, nil
+			return m, requestWindowSizeCmd()
 		}
 		if inserted {
-			m.notice = fmt.Sprintf("New high score: %d points (#%d)", msg.score, rank)
+			m.notice = fmt.Sprintf("✓ Score saved: %d points (#%d)", msg.score, rank)
 		} else {
-			m.notice = fmt.Sprintf("Score %d did not make the top 10", msg.score)
+			m.notice = fmt.Sprintf("Score %d not saved (outside top 10)", msg.score)
 		}
-		return m, nil
+		return m, requestWindowSizeCmd()
 
 	case tea.KeyPressMsg:
 		return m.handleKey(msg)
@@ -354,10 +388,10 @@ func (m *menuModel) handleKey(key tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, m.launchGame(item.slug, item.label)
 
 		case itemScores:
-			return newScoresModel(m.store, m.user, m.session), nil
+			return newScoresModel(m.store, m.user, m.session, m.windowSized), nil
 
 		case itemRename:
-			return newRenameModel(m.store, m.user, m.session), nil
+			return newRenameModel(m.store, m.user, m.session, m.windowSized), nil
 
 		case itemQuit:
 			return m, tea.Quit
@@ -416,7 +450,7 @@ func (m *menuModel) View() tea.View {
 }
 
 //
-// High scores
+// High scores (tabbed leaderboard)
 //
 
 type scoresModel struct {
@@ -424,34 +458,98 @@ type scoresModel struct {
 	store   *Store
 	session ssh.Session
 	user    *User
-	rows    []ScoreRow
-	errMsg  string
+
+	games     []GameRow
+	activeTab int
+	scores    map[string][]ScoreWithName
+	userBests map[string]int
+	errMsg    string
 }
 
-func newScoresModel(store *Store, user *User, sess ssh.Session) *scoresModel {
-	m := &scoresModel{store: store, user: user, session: sess}
-	rows, err := store.TopScores(context.Background(), 10)
+func newScoresModel(store *Store, user *User, sess ssh.Session, ws ...windowSized) *scoresModel {
+	var size windowSized
+	if len(ws) > 0 {
+		size = ws[0]
+	}
+
+	m := &scoresModel{
+		windowSized: size,
+		store:       store,
+		session:     sess,
+		user:        user,
+		scores:      make(map[string][]ScoreWithName),
+		userBests:   make(map[string]int),
+	}
+
+	games, err := store.ListGames(context.Background())
 	if err != nil {
 		m.errMsg = err.Error()
-	} else {
-		m.rows = rows
+		return m
 	}
+	m.games = games
+
+	for _, g := range games {
+		rows, err := store.TopScoresWithNames(context.Background(), g.Slug, 10)
+		if err != nil {
+			m.errMsg = err.Error()
+			return m
+		}
+		m.scores[g.Slug] = rows
+
+		best, err := store.UserBestForGame(context.Background(), user.ID, g.Slug)
+		if err != nil {
+			m.errMsg = err.Error()
+			return m
+		}
+		m.userBests[g.Slug] = best
+	}
+
 	return m
 }
 
-func (m *scoresModel) Init() tea.Cmd { return nil }
+func (m *scoresModel) Init() tea.Cmd {
+	return requestWindowSizeCmd()
+}
 
 func (m *scoresModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.resize(msg)
 		return m, nil
+
 	case tea.KeyPressMsg:
 		switch msg.String() {
 		case "ctrl+c":
 			return m, tea.Quit
+
 		case "esc", "q", "backspace":
-			return newMenuModel(m.store, m.user, m.session), nil
+			return newMenuModel(m.store, m.user, m.session, m.windowSized), nil
+
+		case "left", "h":
+			if m.activeTab > 0 {
+				m.activeTab--
+			}
+
+		case "right", "l":
+			if m.activeTab < len(m.games)-1 {
+				m.activeTab++
+			}
+
+		case "tab":
+			if len(m.games) > 0 {
+				m.activeTab = (m.activeTab + 1) % len(m.games)
+			}
+
+		case "shift+tab":
+			if len(m.games) > 0 {
+				m.activeTab = (m.activeTab - 1 + len(m.games)) % len(m.games)
+			}
+
+		case "1", "2", "3", "4", "5", "6", "7", "8", "9":
+			idx := int(msg.String()[0] - '1')
+			if idx >= 0 && idx < len(m.games) {
+				m.activeTab = idx
+			}
 		}
 	}
 	return m, nil
@@ -465,18 +563,39 @@ func (m *scoresModel) View() tea.View {
 
 	if m.errMsg != "" {
 		b.WriteString(errorStyle.Render("✗ " + m.errMsg))
-	} else if len(m.rows) == 0 {
-		b.WriteString(mutedStyle.Render("No scores yet. Be the first!"))
+		b.WriteString("\n\n")
+		b.WriteString(keyHints("esc", "back", "ctrl+c", "quit"))
+		return renderView(m.center(b.String()))
+	}
+
+	if len(m.games) == 0 {
+		b.WriteString(mutedStyle.Render("No games registered yet."))
+		b.WriteString("\n\n")
+		b.WriteString(keyHints("esc", "back", "ctrl+c", "quit"))
+		return renderView(m.center(b.String()))
+	}
+
+	var tabs []string
+	for i, g := range m.games {
+		tabs = append(tabs, renderTab(g.Name, i == m.activeTab))
+	}
+	b.WriteString(lipgloss.JoinHorizontal(lipgloss.Top, tabs...))
+	b.WriteString("\n\n")
+
+	game := m.games[m.activeTab]
+	rows := m.scores[game.Slug]
+
+	if len(rows) == 0 {
+		b.WriteString(mutedStyle.Render("No scores yet for " + game.Name + ". Be the first!"))
 	} else {
 		b.WriteString(tableHeaderStyle.Width(4).Render("#"))
-		b.WriteString(tableHeaderStyle.Width(18).Render("GAME"))
-		b.WriteString(tableHeaderStyle.Width(14).Render("PLAYER"))
-		b.WriteString(tableHeaderStyle.Width(8).Align(lipgloss.Right).Render("SCORE"))
+		b.WriteString(tableHeaderStyle.Width(28).Render("PLAYER"))
+		b.WriteString(tableHeaderStyle.Width(12).Align(lipgloss.Right).Render("SCORE"))
 		b.WriteString("\n")
 		b.WriteString(divider())
 		b.WriteString("\n")
 
-		for i, r := range m.rows {
+		for i, r := range rows {
 			rank := fmt.Sprintf("%d", i+1)
 			rankStyle := rankNormal
 			switch i {
@@ -488,12 +607,19 @@ func (m *scoresModel) View() tea.View {
 				rankStyle = rankBronze
 			}
 
+			isUser := r.Username == m.user.Username
+
 			b.WriteString(lipgloss.NewStyle().Width(4).Render(rankStyle.Render(rank)))
-			b.WriteString(lipgloss.NewStyle().Width(18).Render(r.Game))
-			b.WriteString(lipgloss.NewStyle().Width(14).Render(r.Username))
+
+			nameStyle := lipgloss.NewStyle().Width(28)
+			if isUser {
+				nameStyle = nameStyle.Foreground(colSuccess).Bold(true)
+			}
+			b.WriteString(nameStyle.Render(r.Username))
+
 			b.WriteString(
 				lipgloss.NewStyle().
-					Width(8).
+					Width(12).
 					Align(lipgloss.Right).
 					Render(scoreValueStyle.Render(fmt.Sprintf("%d", r.Score))),
 			)
@@ -501,17 +627,29 @@ func (m *scoresModel) View() tea.View {
 		}
 	}
 
-	b.WriteString("\n")
+	if best := m.userBests[game.Slug]; best > 0 {
+		b.WriteString("\n")
+		b.WriteString(subheadingStyle.Render("Your personal best: "))
+		b.WriteString(scoreValueStyle.Render(fmt.Sprintf("%d", best)))
+	}
+
+	b.WriteString("\n\n")
 	b.WriteString(divider())
 	b.WriteString("\n")
-	b.WriteString(keyHints("esc", "back", "ctrl+c", "quit"))
+
+	if len(m.games) > 1 {
+		b.WriteString(keyHints(
+			"←→", "switch game",
+			"1-9", "jump to tab",
+			"esc", "back",
+			"ctrl+c", "quit",
+		))
+	} else {
+		b.WriteString(keyHints("esc", "back", "ctrl+c", "quit"))
+	}
 
 	return renderView(m.center(b.String()))
 }
-
-//
-// Rename username
-//
 
 //
 // Rename username
@@ -527,8 +665,13 @@ type renameModel struct {
 	cursorVisible bool
 }
 
-func newRenameModel(store *Store, user *User, sess ssh.Session) *renameModel {
+func newRenameModel(store *Store, user *User, sess ssh.Session, ws ...windowSized) *renameModel {
+	var size windowSized
+	if len(ws) > 0 {
+		size = ws[0]
+	}
 	return &renameModel{
+		windowSized:   size,
 		store:         store,
 		session:       sess,
 		user:          user,
@@ -537,7 +680,9 @@ func newRenameModel(store *Store, user *User, sess ssh.Session) *renameModel {
 	}
 }
 
-func (m *renameModel) Init() tea.Cmd { return blinkCmd() }
+func (m *renameModel) Init() tea.Cmd {
+	return tea.Batch(blinkCmd(), requestWindowSizeCmd())
+}
 
 func (m *renameModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
@@ -559,7 +704,7 @@ func (m *renameModel) handleKey(key tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 
 	case "esc":
-		return newMenuModel(m.store, m.user, m.session), nil
+		return newMenuModel(m.store, m.user, m.session, m.windowSized), nil
 
 	case "enter":
 		username := strings.TrimSpace(m.username)
@@ -580,7 +725,7 @@ func (m *renameModel) handleKey(key tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.user.Username = username
-		return newMenuModel(m.store, m.user, m.session), nil
+		return newMenuModel(m.store, m.user, m.session, m.windowSized), nil
 
 	case "backspace", "ctrl+h":
 		if len(m.username) > 0 {
