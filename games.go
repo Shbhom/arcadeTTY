@@ -20,6 +20,7 @@ import (
 
 var gameBinaries = map[string]string{
 	"sharpshooter": "sharpshooter",
+	"dino":         "dino",
 }
 
 type gameFinishedMsg struct {
