@@ -176,7 +176,6 @@ func initSprites() {
 
 	cactusStyle := engine.Cell{Foreground: colError}
 
-	// Small single cactus (4x4) — two arm variants.
 	cactusSmallSingle = []*sprite.Frame{
 		blockFrame(cactusStyle,
 			" ██ ",
@@ -192,7 +191,6 @@ func initSprites() {
 		),
 	}
 
-	// Small double cactus (7x4).
 	cactusSmallDouble = []*sprite.Frame{
 		blockFrame(cactusStyle,
 			" ██ ██ ",
@@ -202,7 +200,6 @@ func initSprites() {
 		),
 	}
 
-	// Tall single cactus (4x6) — two arm variants at different heights.
 	cactusTallSingle = []*sprite.Frame{
 		blockFrame(cactusStyle,
 			" ██ ",
@@ -222,7 +219,6 @@ func initSprites() {
 		),
 	}
 
-	// Tall double cactus (7x6).
 	cactusTallDouble = []*sprite.Frame{
 		blockFrame(cactusStyle,
 			" ██ ██ ",
@@ -234,7 +230,6 @@ func initSprites() {
 		),
 	}
 
-	// Pterodactyl: 8x3, wings up / wings down.
 	pteroStyle := engine.Cell{Foreground: colWarning}
 	pteroFrames = []*sprite.Frame{
 		blockFrame(pteroStyle,
@@ -274,7 +269,7 @@ type obstacle struct {
 	h      float64
 	kind   int
 	flying bool
-	high   bool // bird at head height (duck) vs low height (jump)
+	high   bool
 	seed   int
 }
 
@@ -310,11 +305,11 @@ type game struct {
 	runAnim  *sprite.Animation
 
 	// Obstacles
-	obstacles           []*obstacle
-	distanceToNextSpawn float64
-	lastKind            int
-	lastWidth           float64
-	rng                 *rand.Rand
+	obstacles    []*obstacle
+	nextSpawnGap float64
+	lastKind     int
+	lastWidth    float64
+	rng          *rand.Rand
 
 	// Juice
 	particles      []particle
@@ -322,7 +317,7 @@ type game struct {
 	milestoneFlash float64
 	milestoneText  string
 
-	// End-of-round stats for game-over screen
+	// End-of-round stats
 	lastScore int
 	lastRank  int
 	lastNewPB bool
@@ -342,7 +337,7 @@ func newGame() *game {
 		dinoX:       4,
 		screenW:     80,
 		screenH:     24,
-		groundLineY: 20,
+		groundLineY: 16,
 		lastKind:    -1,
 	}
 
@@ -377,17 +372,6 @@ func (g *game) dinoBox() geometry.Rect {
 	)
 }
 
-func (g *game) spawnAheadX() float64 {
-	ahead := g.dinoX + 90
-	if limit := g.screenW - 2; limit < ahead {
-		ahead = limit
-	}
-	if ahead < g.dinoX+40 {
-		ahead = g.dinoX + 40
-	}
-	return ahead
-}
-
 func (g *game) reset() {
 	g.phase = phasePlaying
 	g.elapsed = 0
@@ -411,26 +395,11 @@ func (g *game) reset() {
 	g.runAnim.Reset()
 	g.runAnim.Loop = true
 
-	// Prefill the pipeline so obstacles arrive within ~1.2s and a
-	// high pterodactyl appears early to teach ducking.
-	firstX := g.dinoX + 22
-	g.spawnObstacle(kindSmallSingle, false, firstX)
-
-	birdX := g.dinoX + 54
-	g.spawnObstacle(kindBird, true, birdX)
-
-	ahead := g.spawnAheadX()
-	lastX := birdX
-	thirdX := birdX + 22 + g.rng.Float64()*8
-	if thirdX < ahead-8 {
-		k, _ := g.pickObstacleKind()
-		if k == kindBird {
-			k = kindSmallDouble
-		}
-		g.spawnObstacle(k, false, thirdX)
-		lastX = thirdX
-	}
-	g.distanceToNextSpawn = math.Max(14, ahead-lastX)
+	// Give the player a moment before the first cactus arrives, and
+	// introduce the first high bird shortly after.
+	g.spawnObstacle(kindSmallSingle, false, g.dinoX+44)
+	g.spawnObstacle(kindBird, true, g.dinoX+86)
+	g.nextSpawnGap = g.nextGap()
 }
 
 func (g *game) pickObstacleKind() (kind int, highBird bool) {
@@ -474,7 +443,6 @@ func (g *game) pickObstacleKind() (kind int, highBird bool) {
 }
 
 func (g *game) nextGap() float64 {
-	// Randomized time gap converted to cells.
 	t := 0.95 + g.rng.Float64()*1.15
 	gap := g.speed * t
 	if g.lastWidth > 4 {
@@ -547,8 +515,8 @@ func (g *game) spawnObstacle(kind int, highBird bool, x float64) {
 		})
 
 	case kindBird:
-		// High bird: rows [G-5 .. G-2] -> hits standing dino, safe to duck.
-		// Low bird:  rows [G-3 .. G]   -> must jump over.
+		// High bird: rows [G-5 .. G-3] -> hits standing dino, safe to duck.
+		// Low bird:  rows [G-3 .. G-1] -> must jump over.
 		y := g.groundLineY - 5
 		if !highBird {
 			y = g.groundLineY - 3
@@ -592,7 +560,8 @@ func (g *game) spawnCrashBurst() {
 		ang := g.rng.Float64() * math.Pi * 2
 		spd := 6 + g.rng.Float64()*14
 		g.particles = append(g.particles, particle{
-			x: x, y: y,
+			x:       x,
+			y:       y,
 			vx:      math.Cos(ang) * spd,
 			vy:      math.Sin(ang) * spd,
 			life:    0.6 + g.rng.Float64()*0.5,
@@ -703,12 +672,19 @@ func (g *game) Update(dt float64, in *engine.Input) error {
 		g.runAnim.Advance(dt * animRate)
 	}
 
-	// Spawn obstacles based on randomized distance gap.
-	g.distanceToNextSpawn -= g.speed * dt
-	if g.distanceToNextSpawn <= 0 {
+	// Spawn from the right edge once there is enough gap after the
+	// rightmost obstacle.
+	rightmostRight := 0.0
+	for _, o := range g.obstacles {
+		if r := o.x + o.w; r > rightmostRight {
+			rightmostRight = r
+		}
+	}
+	spawnEdge := g.screenW + 2
+	if len(g.obstacles) == 0 || spawnEdge-rightmostRight >= g.nextSpawnGap {
 		k, high := g.pickObstacleKind()
-		g.spawnObstacle(k, high, g.spawnAheadX())
-		g.distanceToNextSpawn = g.nextGap()
+		g.spawnObstacle(k, high, spawnEdge)
+		g.nextSpawnGap = g.nextGap()
 	}
 
 	// Move, collide, prune.
@@ -826,13 +802,27 @@ func (g *game) endRound() {
 
 // ----- drawing -----
 
-func (g *game) Draw(fb *engine.FrameBuffer) {
+func (g *game) updateLayout(fb *engine.FrameBuffer) {
 	g.screenW = float64(fb.Width())
 	g.screenH = float64(fb.Height())
-	g.groundLineY = float64(fb.Height() - 3)
-	if g.groundLineY < 10 {
-		g.groundLineY = 10
+
+	// Vertically center the playfield: ground line sits a bit below
+	// the vertical midpoint so jumps and sky have room above.
+	gy := float64(fb.Height()/2 + 4)
+	if gy < 12 {
+		gy = 12
 	}
+	if gy > float64(fb.Height()-4) {
+		gy = float64(fb.Height() - 4)
+	}
+	if gy < 8 {
+		gy = 8
+	}
+	g.groundLineY = gy
+}
+
+func (g *game) Draw(fb *engine.FrameBuffer) {
+	g.updateLayout(fb)
 
 	if g.onGround && g.phase == phasePlaying {
 		g.dinoY = g.dinoTop()
@@ -851,14 +841,17 @@ func (g *game) Draw(fb *engine.FrameBuffer) {
 
 func (g *game) drawBackground(fb *engine.FrameBuffer) {
 	gy := int(g.groundLineY)
-	// Slow scrolling clouds.
 	clouds := []string{
 		" .-~-. ",
 		"(     )",
 		" '-..-' ",
 	}
-	cloudRows := []int{3, 5, 2}
-	for i, row := range cloudRows {
+	cloudOffsets := []int{11, 8, 14}
+	for i, off := range cloudOffsets {
+		row := gy - off
+		if row < 4 {
+			row = 4 + i
+		}
 		if row >= gy-4 {
 			continue
 		}
