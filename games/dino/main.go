@@ -24,22 +24,25 @@ const (
 	// Sprite sizes (cells)
 	dinoW     = 6.0
 	dinoRunH  = 4.0
-	dinoDuckH = 3.0
+	dinoDuckH = 2.0
 
-	smallCactusW = 3.0
-	smallCactusH = 4.0
-	largeCactusW = 5.0
-	largeCactusH = 6.0
-	pteroW       = 5.0
-	pteroH       = 2.0
+	smallCactusW = 4.0
+	smallDoubleW = 7.0
+	smallH       = 4.0
+
+	tallCactusW = 4.0
+	tallDoubleW = 7.0
+	tallH       = 6.0
+
+	pteroW = 8.0
+	pteroH = 3.0
 
 	// Physics (cells / second)
-	gravity      = 55.0
-	jumpVelocity = 25.0 // peak ≈ jumpVelocity² / (2*gravity) ≈ 5.7 cells
-	baseSpeed    = 10.0
-	maxSpeed     = 24.0
-	speedRamp    = 0.22
-	spawnEvery   = 1.55
+	gravity      = 52.0
+	jumpVelocity = 26.0 // peak ≈ 6.5 cells
+	baseSpeed    = 18.0
+	maxSpeed     = 36.0
+	speedGain    = 0.015
 )
 
 var (
@@ -52,6 +55,7 @@ var (
 	colBright  = engine.RGB(240, 245, 250)
 	colGold    = engine.RGB(251, 191, 36)
 	colGround  = engine.RGB(71, 85, 105)
+	colCloud   = engine.RGB(38, 48, 66)
 	colSurface = engine.RGB(15, 23, 42)
 	colBorder  = engine.RGB(51, 65, 85)
 )
@@ -102,23 +106,27 @@ func computeRank(myScore int, topScores []arcadeTopScore) int {
 	return rank
 }
 
-// ----- compact sprites (inspired by go-dinorun) -----
+// ----- sprites -----
 
 var (
 	dinoRunFrames  []*sprite.Frame
 	dinoDuckFrame  *sprite.Frame
 	dinoJumpFrame  *sprite.Frame
 	dinoCrashFrame *sprite.Frame
-	cactusSmall    []*sprite.Frame
-	cactusLarge    []*sprite.Frame
-	pteroFrames    []*sprite.Frame
+
+	cactusSmallSingle []*sprite.Frame
+	cactusSmallDouble []*sprite.Frame
+	cactusTallSingle  []*sprite.Frame
+	cactusTallDouble  []*sprite.Frame
+
+	pteroFrames []*sprite.Frame
 )
 
 func blockFrame(style engine.Cell, lines ...string) *sprite.Frame {
 	maxW := 0
 	for _, l := range lines {
-		if len([]rune(l)) > maxW {
-			maxW = len([]rune(l))
+		if n := len([]rune(l)); n > maxW {
+			maxW = n
 		}
 	}
 	out := make([]string, len(lines))
@@ -135,7 +143,6 @@ func blockFrame(style engine.Cell, lines ...string) *sprite.Frame {
 func initSprites() {
 	dinoStyle := engine.Cell{Foreground: colSuccess}
 
-	// 6x4 T-Rex silhouette: head top-right, tail left, two legs.
 	dinoRunFrames = []*sprite.Frame{
 		blockFrame(dinoStyle,
 			"  ▄▄▄▄",
@@ -147,71 +154,98 @@ func initSprites() {
 			"  ▄▄▄▄",
 			"  ███▀",
 			"▀█████",
-			"  ██  ",
+			"  ███ ",
 		),
 	}
 	dinoJumpFrame = blockFrame(dinoStyle,
 		"  ▄▄▄▄",
 		"  ███▀",
 		"▀█████",
-		" ██ █ ",
+		"██  ██",
 	)
 	dinoDuckFrame = blockFrame(dinoStyle,
 		"▄▄▄▄▄▄",
-		"██████",
-		" ██ ██",
+		"█████▀",
 	)
 	dinoCrashFrame = blockFrame(dinoStyle,
 		"  ▄▄▄▄",
 		"  ██▀█",
 		"▀█████",
-		"  ██  ",
+		"  ███ ",
 	)
 
 	cactusStyle := engine.Cell{Foreground: colError}
-	cactusSmall = []*sprite.Frame{
+
+	// Small single cactus (4x4) — two arm variants.
+	cactusSmallSingle = []*sprite.Frame{
 		blockFrame(cactusStyle,
-			" █ ",
-			"███",
-			" █ ",
-			" █ ",
+			" ██ ",
+			"███ ",
+			" ██ ",
+			" ██ ",
 		),
 		blockFrame(cactusStyle,
-			" █ ",
-			" ██",
-			" █ ",
-			" █ ",
-		),
-	}
-	cactusLarge = []*sprite.Frame{
-		blockFrame(cactusStyle,
-			"  █  ",
-			" ██  ",
-			"  █ █",
-			"  ██ ",
-			"  █  ",
-			"  █  ",
-		),
-		blockFrame(cactusStyle,
-			"  █  ",
-			"  ██ ",
-			" █ █ ",
-			"  ██ ",
-			"  █  ",
-			"  █  ",
+			" ██ ",
+			" ███",
+			" ██ ",
+			" ██ ",
 		),
 	}
 
+	// Small double cactus (7x4).
+	cactusSmallDouble = []*sprite.Frame{
+		blockFrame(cactusStyle,
+			" ██ ██ ",
+			"███ ███",
+			" ██ ██ ",
+			" ██ ██ ",
+		),
+	}
+
+	// Tall single cactus (4x6) — two arm variants at different heights.
+	cactusTallSingle = []*sprite.Frame{
+		blockFrame(cactusStyle,
+			" ██ ",
+			"███ ",
+			" ██ ",
+			" ██ ",
+			" ███",
+			" ██ ",
+		),
+		blockFrame(cactusStyle,
+			" ██ ",
+			" ███",
+			" ██ ",
+			" ██ ",
+			"███ ",
+			" ██ ",
+		),
+	}
+
+	// Tall double cactus (7x6).
+	cactusTallDouble = []*sprite.Frame{
+		blockFrame(cactusStyle,
+			" ██ ██ ",
+			"███ ███",
+			" ██ ██ ",
+			" ██ ██ ",
+			" ██ ██ ",
+			" ██ ██ ",
+		),
+	}
+
+	// Pterodactyl: 8x3, wings up / wings down.
 	pteroStyle := engine.Cell{Foreground: colWarning}
 	pteroFrames = []*sprite.Frame{
 		blockFrame(pteroStyle,
-			"█▄ ▄█",
-			" ███ ",
+			" ██▄ ▄██",
+			"▀██████▀",
+			"  ▀██▀  ",
 		),
 		blockFrame(pteroStyle,
-			" ██  ",
-			"█████",
-			"  █  ",
+			"  ▄██▄  ",
+			"▀██████▀",
+			" ██▀ ██ ",
 		),
 	}
 }
@@ -224,10 +258,33 @@ const (
 	phaseOver
 )
 
+const (
+	kindSmallSingle = 1
+	kindSmallDouble = 2
+	kindTallSingle  = 3
+	kindTallDouble  = 4
+	kindBird        = 5
+)
+
 type obstacle struct {
 	sprite *sprite.Sprite
+	x      float64
+	y      float64
 	w      float64
 	h      float64
+	kind   int
+	flying bool
+	high   bool // bird at head height (duck) vs low height (jump)
+	seed   int
+}
+
+type particle struct {
+	x, y    float64
+	vx, vy  float64
+	life    float64
+	maxLife float64
+	ch      rune
+	color   engine.Color
 }
 
 type game struct {
@@ -239,12 +296,13 @@ type game struct {
 	speed    float64
 	best     int
 
+	dinoX       float64
 	groundLineY float64
 	screenW     float64
 	screenH     float64
 
 	// Dino state
-	dinoY    float64 // top row of dino sprite
+	dinoY    float64
 	dinoVy   float64
 	onGround bool
 	ducking  bool
@@ -252,11 +310,24 @@ type game struct {
 	runAnim  *sprite.Animation
 
 	// Obstacles
-	obstacles  []*obstacle
-	spawnTimer float64
-	rng        *rand.Rand
+	obstacles           []*obstacle
+	distanceToNextSpawn float64
+	lastKind            int
+	lastWidth           float64
+	rng                 *rand.Rand
 
-	// Layer (recreated each frame so restarts never leave trails)
+	// Juice
+	particles      []particle
+	lastMilestone  int
+	milestoneFlash float64
+	milestoneText  string
+
+	// End-of-round stats for game-over screen
+	lastScore int
+	lastRank  int
+	lastNewPB bool
+
+	// Layer (recreated each frame to avoid trails)
 	worldLayer *sprite.Layer
 }
 
@@ -268,18 +339,53 @@ func newGame() *game {
 		phase:       phaseStart,
 		speed:       baseSpeed,
 		rng:         rand.New(rand.NewSource(time.Now().UnixNano())),
-		groundLineY: 20,
+		dinoX:       4,
 		screenW:     80,
 		screenH:     24,
-		spawnTimer:  1.0,
-		onGround:    true,
+		groundLineY: 20,
+		lastKind:    -1,
 	}
 
 	g.runAnim = sprite.NewAnimation(10, dinoRunFrames...)
 	g.runAnim.Loop = true
-	g.dinoY = g.groundLineY - dinoRunH
+	g.dinoY = g.dinoTop()
 
 	return g
+}
+
+func (g *game) dinoTop() float64 {
+	if g.ducking {
+		return g.groundLineY - dinoDuckH
+	}
+	return g.groundLineY - dinoRunH
+}
+
+func (g *game) dinoBox() geometry.Rect {
+	if g.ducking {
+		return geometry.NewRect(
+			g.dinoX+1.0,
+			g.dinoY+0.5,
+			dinoW-2.0,
+			dinoDuckH-0.8,
+		)
+	}
+	return geometry.NewRect(
+		g.dinoX+1.2,
+		g.dinoY+0.8,
+		dinoW-2.4,
+		dinoRunH-1.5,
+	)
+}
+
+func (g *game) spawnAheadX() float64 {
+	ahead := g.dinoX + 90
+	if limit := g.screenW - 2; limit < ahead {
+		ahead = limit
+	}
+	if ahead < g.dinoX+40 {
+		ahead = g.dinoX + 40
+	}
+	return ahead
 }
 
 func (g *game) reset() {
@@ -291,37 +397,232 @@ func (g *game) reset() {
 	g.onGround = true
 	g.ducking = false
 	g.crash = false
-	g.dinoY = g.groundLineY - dinoRunH
+	g.dinoY = g.dinoTop()
 	g.obstacles = nil
-	g.spawnTimer = 1.0
-	g.runAnim.Loop = true
+	g.particles = nil
+	g.lastKind = -1
+	g.lastWidth = 0
+	g.lastMilestone = 0
+	g.milestoneFlash = 0
+	g.milestoneText = ""
+	g.lastScore = 0
+	g.lastRank = 0
+	g.lastNewPB = false
 	g.runAnim.Reset()
-	g.worldLayer = sprite.NewLayer()
-}
+	g.runAnim.Loop = true
 
-func (g *game) dinoTop() float64 {
-	if g.ducking {
-		return g.groundLineY - dinoDuckH
+	// Prefill the pipeline so obstacles arrive within ~1.2s and a
+	// high pterodactyl appears early to teach ducking.
+	firstX := g.dinoX + 22
+	g.spawnObstacle(kindSmallSingle, false, firstX)
+
+	birdX := g.dinoX + 54
+	g.spawnObstacle(kindBird, true, birdX)
+
+	ahead := g.spawnAheadX()
+	lastX := birdX
+	thirdX := birdX + 22 + g.rng.Float64()*8
+	if thirdX < ahead-8 {
+		k, _ := g.pickObstacleKind()
+		if k == kindBird {
+			k = kindSmallDouble
+		}
+		g.spawnObstacle(k, false, thirdX)
+		lastX = thirdX
 	}
-	return g.groundLineY - dinoRunH
+	g.distanceToNextSpawn = math.Max(14, ahead-lastX)
 }
 
-func (g *game) dinoBox() geometry.Rect {
-	h := dinoRunH
-	if g.ducking {
-		h = dinoDuckH
+func (g *game) pickObstacleKind() (kind int, highBird bool) {
+	birdChance := 0.24
+	if g.distance > 450 {
+		birdChance = 0.32
 	}
-	return geometry.NewRect(
-		float64(dinoX)+1,
-		g.dinoY+1,
-		dinoW-2,
-		h-1.5,
-	)
+	if g.rng.Float64() < birdChance {
+		high := g.rng.Float64() < 0.65 // 65% high (duck), 35% low (jump)
+		return kindBird, high
+	}
+
+	pool := []int{
+		kindSmallSingle,
+		kindSmallSingle,
+		kindSmallDouble,
+		kindTallSingle,
+		kindSmallDouble,
+		kindTallDouble,
+	}
+	if g.distance < 120 {
+		pool = []int{
+			kindSmallSingle,
+			kindSmallSingle,
+			kindSmallDouble,
+			kindSmallSingle,
+			kindSmallDouble,
+		}
+	}
+
+	k := pool[g.rng.Intn(len(pool))]
+	if k == g.lastKind && len(pool) > 1 {
+		for tries := 0; tries < 4; tries++ {
+			k = pool[g.rng.Intn(len(pool))]
+			if k != g.lastKind {
+				break
+			}
+		}
+	}
+	return k, false
 }
 
-const dinoX = 3.0
+func (g *game) nextGap() float64 {
+	// Randomized time gap converted to cells.
+	t := 0.95 + g.rng.Float64()*1.15
+	gap := g.speed * t
+	if g.lastWidth > 4 {
+		gap -= g.lastWidth * 0.4
+	}
+	if gap < 14 {
+		gap = 14
+	}
+	return gap
+}
+
+func (g *game) spawnObstacle(kind int, highBird bool, x float64) {
+	g.lastKind = kind
+
+	switch kind {
+	case kindSmallSingle:
+		frame := cactusSmallSingle[g.rng.Intn(len(cactusSmallSingle))]
+		g.lastWidth = smallCactusW
+		g.obstacles = append(g.obstacles, &obstacle{
+			sprite: &sprite.Sprite{
+				Position: geometry.Vector2{X: x, Y: g.groundLineY - smallH},
+				Frame:    frame,
+				Overlay:  true,
+			},
+			x: x, y: g.groundLineY - smallH,
+			w: smallCactusW, h: smallH,
+			kind: kind,
+		})
+
+	case kindSmallDouble:
+		frame := cactusSmallDouble[0]
+		g.lastWidth = smallDoubleW
+		g.obstacles = append(g.obstacles, &obstacle{
+			sprite: &sprite.Sprite{
+				Position: geometry.Vector2{X: x, Y: g.groundLineY - smallH},
+				Frame:    frame,
+				Overlay:  true,
+			},
+			x: x, y: g.groundLineY - smallH,
+			w: smallDoubleW, h: smallH,
+			kind: kind,
+		})
+
+	case kindTallSingle:
+		frame := cactusTallSingle[g.rng.Intn(len(cactusTallSingle))]
+		g.lastWidth = tallCactusW
+		g.obstacles = append(g.obstacles, &obstacle{
+			sprite: &sprite.Sprite{
+				Position: geometry.Vector2{X: x, Y: g.groundLineY - tallH},
+				Frame:    frame,
+				Overlay:  true,
+			},
+			x: x, y: g.groundLineY - tallH,
+			w: tallCactusW, h: tallH,
+			kind: kind,
+		})
+
+	case kindTallDouble:
+		frame := cactusTallDouble[0]
+		g.lastWidth = tallDoubleW
+		g.obstacles = append(g.obstacles, &obstacle{
+			sprite: &sprite.Sprite{
+				Position: geometry.Vector2{X: x, Y: g.groundLineY - tallH},
+				Frame:    frame,
+				Overlay:  true,
+			},
+			x: x, y: g.groundLineY - tallH,
+			w: tallDoubleW, h: tallH,
+			kind: kind,
+		})
+
+	case kindBird:
+		// High bird: rows [G-5 .. G-2] -> hits standing dino, safe to duck.
+		// Low bird:  rows [G-3 .. G]   -> must jump over.
+		y := g.groundLineY - 5
+		if !highBird {
+			y = g.groundLineY - 3
+		}
+		g.lastWidth = pteroW
+		g.obstacles = append(g.obstacles, &obstacle{
+			sprite: &sprite.Sprite{
+				Position: geometry.Vector2{X: x, Y: y},
+				Frame:    pteroFrames[0],
+				Overlay:  true,
+			},
+			x: x, y: y,
+			w: pteroW, h: pteroH,
+			kind: kind, flying: true, high: highBird,
+			seed: g.rng.Intn(2),
+		})
+	}
+}
+
+func (g *game) spawnDust(x, y float64, n int) {
+	for i := 0; i < n; i++ {
+		g.particles = append(g.particles, particle{
+			x:       x + g.rng.Float64()*2,
+			y:       y,
+			vx:      -g.rng.Float64()*6 - 2,
+			vy:      -g.rng.Float64() * 4,
+			life:    0.35 + g.rng.Float64()*0.25,
+			maxLife: 0.6,
+			ch:      []rune{'·', '░', '˙'}[g.rng.Intn(3)],
+			color:   colGround,
+		})
+	}
+}
+
+func (g *game) spawnCrashBurst() {
+	x := g.dinoX + dinoW/2
+	y := g.dinoY + dinoRunH/2
+	chars := []rune{'*', 'x', '!', '+', '·'}
+	colors := []engine.Color{colError, colWarning, colBright}
+	for i := 0; i < 16; i++ {
+		ang := g.rng.Float64() * math.Pi * 2
+		spd := 6 + g.rng.Float64()*14
+		g.particles = append(g.particles, particle{
+			x: x, y: y,
+			vx:      math.Cos(ang) * spd,
+			vy:      math.Sin(ang) * spd,
+			life:    0.6 + g.rng.Float64()*0.5,
+			maxLife: 1.1,
+			ch:      chars[g.rng.Intn(len(chars))],
+			color:   colors[g.rng.Intn(len(colors))],
+		})
+	}
+}
+
+func (g *game) updateParticles(dt float64) {
+	alive := g.particles[:0]
+	for _, p := range g.particles {
+		p.life -= dt
+		if p.life <= 0 {
+			continue
+		}
+		p.x += (p.vx - g.speed*0.25) * dt
+		p.y += p.vy * dt
+		p.vy += 18 * dt
+		alive = append(alive, p)
+	}
+	g.particles = alive
+}
 
 func (g *game) Update(dt float64, in *engine.Input) error {
+	if dt > 0.05 {
+		dt = 0.05
+	}
+
 	switch g.phase {
 	case phaseStart:
 		if in.Started(engine.KeyEnter) || in.Started(' ') {
@@ -340,26 +641,42 @@ func (g *game) Update(dt float64, in *engine.Input) error {
 		if in.Pressed(engine.KeyEscape) {
 			return engine.ErrQuit
 		}
+		g.updateParticles(dt)
 		return nil
 	}
 
 	// Playing.
 	g.elapsed += dt
-	g.speed = math.Min(maxSpeed, baseSpeed+float64(g.distance)*speedRamp/100)
+	g.speed = math.Min(
+		maxSpeed,
+		baseSpeed+math.Max(0, g.distance)*speedGain,
+	)
 	g.distance += g.speed * dt
 
 	if in.Pressed(engine.KeyEscape) {
 		return engine.ErrQuit
 	}
 
+	// Milestone every 100 score.
+	score := int(g.distance / 10)
+	if score >= 100 && score/100 > g.lastMilestone {
+		g.lastMilestone = score / 100
+		g.milestoneFlash = 1.3
+		g.milestoneText = fmt.Sprintf("SPEED UP!  %d", g.lastMilestone*100)
+	}
+	if g.milestoneFlash > 0 {
+		g.milestoneFlash -= dt
+	}
+
+	// Ducking only on ground.
+	g.ducking = in.IsDown(engine.KeyDown) && g.onGround
+
 	// Jump.
 	if (in.Started(' ') || in.Started(engine.KeyUp)) && g.onGround && !g.ducking {
 		g.dinoVy = -jumpVelocity
 		g.onGround = false
+		g.spawnDust(g.dinoX+1, g.groundLineY-1, 5)
 	}
-
-	// Duck.
-	g.ducking = in.IsDown(engine.KeyDown) && g.onGround
 
 	// Vertical physics.
 	if g.onGround {
@@ -372,6 +689,7 @@ func (g *game) Update(dt float64, in *engine.Input) error {
 			g.dinoY = groundTop
 			g.dinoVy = 0
 			g.onGround = true
+			g.spawnDust(g.dinoX+1, g.groundLineY-1, 6)
 			if in.IsDown(engine.KeyDown) {
 				g.ducking = true
 				g.dinoY = g.dinoTop()
@@ -379,32 +697,47 @@ func (g *game) Update(dt float64, in *engine.Input) error {
 		}
 	}
 
-	g.runAnim.Advance(dt)
+	// Run animation scales slightly with speed.
+	animRate := 0.85 + (g.speed/baseSpeed)*0.35
+	if g.onGround && !g.ducking {
+		g.runAnim.Advance(dt * animRate)
+	}
 
-	// Spawn obstacles.
-	g.spawnTimer -= dt
-	if g.spawnTimer <= 0 {
-		g.spawnObstacle()
-		g.spawnTimer = spawnEvery / (g.speed / baseSpeed)
-		if g.spawnTimer < 0.6 {
-			g.spawnTimer = 0.6
-		}
+	// Spawn obstacles based on randomized distance gap.
+	g.distanceToNextSpawn -= g.speed * dt
+	if g.distanceToNextSpawn <= 0 {
+		k, high := g.pickObstacleKind()
+		g.spawnObstacle(k, high, g.spawnAheadX())
+		g.distanceToNextSpawn = g.nextGap()
 	}
 
 	// Move, collide, prune.
 	dinoBox := g.dinoBox()
 	alive := g.obstacles[:0]
 	for _, o := range g.obstacles {
-		o.sprite.Position.X -= g.speed * dt
-		if o.sprite.Position.X+o.w+2 < 0 {
+		o.x -= g.speed * dt
+		o.sprite.Position.X = o.x
+		if o.x+o.w+3 < 0 {
 			continue
 		}
-		obox := geometry.NewRect(
-			o.sprite.Position.X+0.5,
-			o.sprite.Position.Y+0.5,
-			o.w-1,
-			o.h-1,
-		)
+
+		var obox geometry.Rect
+		if o.flying {
+			obox = geometry.NewRect(
+				o.x+0.8,
+				o.y+0.4,
+				o.w-1.6,
+				o.h-0.8,
+			)
+		} else {
+			obox = geometry.NewRect(
+				o.x+0.7,
+				o.y+0.4,
+				o.w-1.4,
+				o.h-0.4,
+			)
+		}
+
 		if dinoBox.Overlaps(obox) {
 			g.endRound()
 			return nil
@@ -413,92 +746,37 @@ func (g *game) Update(dt float64, in *engine.Input) error {
 	}
 	g.obstacles = alive
 
+	g.updateParticles(dt)
 	return nil
 }
 
 func (g *game) dinoSprite() *sprite.Sprite {
 	if g.crash {
 		return &sprite.Sprite{
-			Position: geometry.Vector2{X: dinoX, Y: g.dinoY},
+			Position: geometry.Vector2{X: g.dinoX, Y: g.dinoY},
 			Frame:    dinoCrashFrame,
 			Overlay:  true,
 		}
 	}
 	if g.ducking {
 		return &sprite.Sprite{
-			Position: geometry.Vector2{X: dinoX, Y: g.dinoY},
+			Position: geometry.Vector2{X: g.dinoX, Y: g.dinoY},
 			Frame:    dinoDuckFrame,
 			Overlay:  true,
 		}
 	}
 	if g.onGround {
 		return &sprite.Sprite{
-			Position:  geometry.Vector2{X: dinoX, Y: g.dinoY},
+			Position:  geometry.Vector2{X: g.dinoX, Y: g.dinoY},
 			Animation: g.runAnim,
 			Overlay:   true,
 		}
 	}
 	return &sprite.Sprite{
-		Position: geometry.Vector2{X: dinoX, Y: g.dinoY},
+		Position: geometry.Vector2{X: g.dinoX, Y: g.dinoY},
 		Frame:    dinoJumpFrame,
 		Overlay:  true,
 	}
-}
-
-func (g *game) spawnObstacle() {
-	spawnX := g.screenW + 4
-
-	// Pterodactyls after 200 distance, 20% chance.
-	if g.distance > 200 && g.rng.Float64() < 0.2 {
-		frame := pteroFrames[g.rng.Intn(len(pteroFrames))]
-		// Fly at head height so ducking or jumping over works.
-		y := g.groundLineY - dinoRunH - 2
-		if y < 4 {
-			y = 4
-		}
-		g.obstacles = append(g.obstacles, &obstacle{
-			sprite: &sprite.Sprite{
-				Position: geometry.Vector2{X: spawnX, Y: y},
-				Frame:    frame,
-				Overlay:  true,
-			},
-			w: pteroW,
-			h: pteroH,
-		})
-		return
-	}
-
-	// Large cactus after 150 distance, 35% chance.
-	if g.distance > 150 && g.rng.Float64() < 0.35 {
-		frame := cactusLarge[g.rng.Intn(len(cactusLarge))]
-		g.obstacles = append(g.obstacles, &obstacle{
-			sprite: &sprite.Sprite{
-				Position: geometry.Vector2{
-					X: spawnX,
-					Y: g.groundLineY - largeCactusH,
-				},
-				Frame:   frame,
-				Overlay: true,
-			},
-			w: largeCactusW,
-			h: largeCactusH,
-		})
-		return
-	}
-
-	frame := cactusSmall[g.rng.Intn(len(cactusSmall))]
-	g.obstacles = append(g.obstacles, &obstacle{
-		sprite: &sprite.Sprite{
-			Position: geometry.Vector2{
-				X: spawnX,
-				Y: g.groundLineY - smallCactusH,
-			},
-			Frame:   frame,
-			Overlay: true,
-		},
-		w: smallCactusW,
-		h: smallCactusH,
-	})
 }
 
 func (g *game) endRound() {
@@ -507,13 +785,48 @@ func (g *game) endRound() {
 	if score > g.best {
 		g.best = score
 	}
+
+	g.lastScore = score
+	g.lastRank = 0
+	g.lastNewPB = false
+
+	if g.ctx != nil && score > 0 {
+		g.lastRank = computeRank(score, g.ctx.TopScores)
+		g.lastNewPB = score > g.ctx.UserBest
+
+		if g.lastRank > 0 {
+			entry := arcadeTopScore{
+				Username: g.ctx.User,
+				Score:    score,
+			}
+			updated := make([]arcadeTopScore, 0, 10)
+			inserted := false
+			for i, s := range g.ctx.TopScores {
+				if !inserted && i == g.lastRank-1 {
+					updated = append(updated, entry)
+					inserted = true
+				}
+				if len(updated) < 10 {
+					updated = append(updated, s)
+				}
+			}
+			if !inserted && len(updated) < 10 {
+				updated = append(updated, entry)
+			}
+			g.ctx.TopScores = updated
+		}
+		if score > g.ctx.UserBest {
+			g.ctx.UserBest = score
+		}
+	}
+
+	g.spawnCrashBurst()
 	g.phase = phaseOver
 }
 
 // ----- drawing -----
 
 func (g *game) Draw(fb *engine.FrameBuffer) {
-	// Ground near the bottom, with room above for jumps.
 	g.screenW = float64(fb.Width())
 	g.screenH = float64(fb.Height())
 	g.groundLineY = float64(fb.Height() - 3)
@@ -536,32 +849,80 @@ func (g *game) Draw(fb *engine.FrameBuffer) {
 	}
 }
 
-func (g *game) drawWorld(fb *engine.FrameBuffer) {
-	// Fresh layer each frame: prevents trails after restart.
-	g.worldLayer = sprite.NewLayer()
-
-	// Scrolling ground line.
+func (g *game) drawBackground(fb *engine.FrameBuffer) {
 	gy := int(g.groundLineY)
+	// Slow scrolling clouds.
+	clouds := []string{
+		" .-~-. ",
+		"(     )",
+		" '-..-' ",
+	}
+	cloudRows := []int{3, 5, 2}
+	for i, row := range cloudRows {
+		if row >= gy-4 {
+			continue
+		}
+		cloud := clouds[i%len(clouds)]
+		period := fb.Width() + 20
+		if period < 20 {
+			period = 20
+		}
+		scroll := int(g.distance*(0.15+float64(i)*0.08)) % period
+		x := period - scroll - 8
+		if x < fb.Width()-12 {
+			fb.DrawText(x, row, cloud, colCloud)
+		}
+		if x-period > 0 {
+			fb.DrawText(x-period, row, cloud, colCloud)
+		}
+	}
+}
+
+func (g *game) drawGround(fb *engine.FrameBuffer) {
+	gy := int(g.groundLineY)
+	if gy < 0 || gy >= fb.Height() {
+		return
+	}
+	w := fb.Width()
+	row := make([]rune, w)
 	scroll := int(g.distance * 2)
-	for x := 0; x < fb.Width(); x++ {
-		worldX := x + scroll
+	for x := 0; x < w; x++ {
+		wx := x + scroll
 		ch := '─'
-		if worldX%13 == 0 {
+		if wx%17 == 0 {
 			ch = '╵'
-		} else if worldX%29 == 0 {
+		} else if wx%31 == 0 {
 			ch = '╶'
 		}
-		fb.Set(x, gy, engine.Cell{Character: ch, Foreground: colGround})
+		row[x] = ch
 	}
+	fb.DrawText(0, gy, string(row), colGround)
+}
 
-	// Dino.
+func (g *game) drawWorld(fb *engine.FrameBuffer) {
+	g.drawBackground(fb)
+	g.drawGround(fb)
+
+	g.worldLayer = sprite.NewLayer()
 	g.worldLayer.Add(g.dinoSprite())
 
-	// Obstacles.
 	for _, o := range g.obstacles {
+		if o.flying {
+			frameIdx := int(g.elapsed*10+float64(o.seed)) % len(pteroFrames)
+			o.sprite.Frame = pteroFrames[frameIdx]
+		}
 		g.worldLayer.Add(o.sprite)
 	}
 	g.worldLayer.Draw(fb)
+
+	// Particles.
+	for _, p := range g.particles {
+		px := int(math.Round(p.x))
+		py := int(math.Round(p.y))
+		if px >= 0 && px < fb.Width() && py >= 0 && py < fb.Height() {
+			fb.Set(px, py, engine.Cell{Character: p.ch, Foreground: p.color})
+		}
+	}
 
 	// HUD.
 	score := int(g.distance / 10)
@@ -582,6 +943,12 @@ func (g *game) drawWorld(fb *engine.FrameBuffer) {
 		fb.DrawText(1, 2, fmt.Sprintf(" YOUR BEST %d", g.ctx.UserBest), colMuted)
 	}
 
+	// Milestone flash.
+	if g.milestoneFlash > 0 && g.milestoneText != "" {
+		centerText(fb, 5, g.milestoneText, colGold)
+	}
+
+	// Controls hint.
 	fb.DrawText(1, fb.Height()-2, " SPACE/↑ jump · ↓ duck · ESC back to arcade", colMuted)
 }
 
@@ -619,6 +986,8 @@ func (g *game) drawStart(fb *engine.FrameBuffer) {
 	}
 
 	centerText(fb, y, "SPACE / ↑ jump   ·   ↓ duck", colBody)
+	y++
+	centerText(fb, y, "dodge high birds (duck) and low birds (jump)", colMuted)
 	y++
 	centerText(fb, y, "ESC back to arcade", colBody)
 	y += 2
@@ -683,36 +1052,34 @@ func (g *game) drawOver(fb *engine.FrameBuffer) {
 		engine.Cell{Character: ' ', Background: colSurface})
 	fb.DrawBox(bx, by, bw, bh, colPrimary)
 
-	score := int(g.distance / 10)
 	y := by + 1
 
 	centerTextIn(fb, bx, bw, y, "GAME OVER", colError)
 	y++
-	centerTextIn(fb, bx, bw, y, fmt.Sprintf("%d", score), colWarning)
+	centerTextIn(fb, bx, bw, y, fmt.Sprintf("%d", g.lastScore), colWarning)
 	y++
 
-	if g.ctx != nil && score > 0 {
-		rank := computeRank(score, g.ctx.TopScores)
-		isNewPB := score > g.ctx.UserBest
-
-		switch {
-		case isNewPB && rank > 0:
-			centerTextIn(fb, bx, bw, y, "★ NEW PERSONAL BEST ★", colGold)
-			y++
-			centerTextIn(fb, bx, bw, y, fmt.Sprintf("RANK #%d · TOP 10", rank), colSuccess)
-			y++
-		case isNewPB:
-			centerTextIn(fb, bx, bw, y, "NEW PERSONAL BEST", colSuccess)
-			y++
-		case rank > 0:
-			centerTextIn(fb, bx, bw, y, fmt.Sprintf("RANK #%d · TOP 10", rank), colSuccess)
-			y++
-		}
+	switch {
+	case g.lastNewPB && g.lastRank > 0:
+		centerTextIn(fb, bx, bw, y, "★ NEW PERSONAL BEST ★", colGold)
+		y++
+		centerTextIn(fb, bx, bw, y, fmt.Sprintf("RANK #%d · TOP 10", g.lastRank), colSuccess)
+		y++
+	case g.lastNewPB:
+		centerTextIn(fb, bx, bw, y, "NEW PERSONAL BEST", colSuccess)
+		y++
+	case g.lastRank > 0:
+		centerTextIn(fb, bx, bw, y, fmt.Sprintf("RANK #%d · TOP 10", g.lastRank), colSuccess)
+		y++
 	}
 
 	y++
+	best := 0
+	if g.ctx != nil {
+		best = g.ctx.UserBest
+	}
 	centerTextIn(fb, bx, bw, y,
-		fmt.Sprintf("Distance %d · Best %d", score, g.ctx.UserBest), colMuted)
+		fmt.Sprintf("Distance %d · Best %d", g.lastScore, best), colMuted)
 
 	centerTextIn(fb, bx, bw, by+bh-2,
 		"R retry  ·  ESC back to arcade", colBright)
