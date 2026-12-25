@@ -3,15 +3,12 @@ package main
 import (
 	"context"
 	"crypto/rand"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -20,6 +17,7 @@ import (
 	"github.com/shubhom/arcadeTTY/internal/lifecycle"
 	"github.com/shubhom/arcadeTTY/internal/process"
 	"github.com/shubhom/arcadeTTY/internal/terminal"
+	"github.com/shubhom/arcadeTTY/internal/workspace"
 )
 
 var gameBinaries = map[string]string{
@@ -62,22 +60,28 @@ type gameContextJSON struct {
 	UserBest  int                `json:"userBest"`
 }
 
-func writeGameContext(
+func buildGameContext(
 	ctx context.Context,
 	store *Store,
 	user *User,
 	gameSlug, gameName string,
-) (string, error) {
+) (gameContextJSON, error) {
 	top, err := store.TopScoresWithNames(ctx, gameSlug, 10)
 	if err != nil {
-		return "", err
+		return gameContextJSON{}, fmt.Errorf(
+			"fetch top scores: %w", err,
+		)
 	}
+
 	best, err := store.UserBestForGame(ctx, user.ID, gameSlug)
 	if err != nil {
-		return "", err
+		return gameContextJSON{}, fmt.Errorf(
+			"fetch personal best: %w", err,
+		)
 	}
 
 	scores := make([]gameContextScore, 0, len(top))
+
 	for _, s := range top {
 		scores = append(scores, gameContextScore{
 			Username: s.Username,
@@ -85,37 +89,26 @@ func writeGameContext(
 		})
 	}
 
-	payload := gameContextJSON{
+	return gameContextJSON{
 		Game:      gameSlug,
 		GameName:  gameName,
 		User:      user.Username,
 		TopScores: scores,
 		UserBest:  best,
-	}
-
-	f, err := os.CreateTemp("", "arcade-ctx-*.json")
-	if err != nil {
-		return "", err
-	}
-	path := f.Name()
-
-	if err := json.NewEncoder(f).Encode(payload); err != nil {
-		f.Close()
-		os.Remove(path)
-		return "", err
-	}
-	if err := f.Close(); err != nil {
-		os.Remove(path)
-		return "", err
-	}
-	return path, nil
+	}, nil
 }
 
 type managedGameCommand struct {
-	sess        ssh.Session
-	binary      string
-	scoreFile   string
-	contextFile string
+	sess ssh.Session
+
+	binary   string
+	gameSlug string
+	gameName string
+
+	store *Store
+	user  User
+
+	score int
 
 	stdin  io.Reader
 	stdout io.Writer
@@ -131,12 +124,11 @@ func (c *managedGameCommand) SetStdout(w io.Writer) {
 
 func (c *managedGameCommand) SetStderr(io.Writer) {}
 
-func (c *managedGameCommand) Run() error {
+func (c *managedGameCommand) Run() (runErr error) {
 	release, err := appLifecycle.Acquire()
 	if err != nil {
 		return err
 	}
-
 	defer release()
 
 	ctx, cancel := context.WithCancel(c.sess.Context())
@@ -180,6 +172,51 @@ func (c *managedGameCommand) Run() error {
 		return fmt.Errorf("resolve game binary: %w", err)
 	}
 
+	// Create execution-owned workspace.
+	w, err := workspace.New()
+	if err != nil {
+		return err
+	}
+
+	log.Printf("workspace created: path=%s", w.Path())
+
+	defer func() {
+		if err := w.Close(); err != nil {
+			runErr = errors.Join(runErr, err)
+
+			log.Printf(
+				"workspace cleanup failed: path=%s error=%v",
+				w.Path(),
+				err,
+			)
+
+			return
+		}
+
+		log.Printf("workspace cleaned up: path=%s", w.Path())
+	}()
+
+	// Prepare game context.
+	gameContext, err := buildGameContext(
+		ctx,
+		c.store,
+		&c.user,
+		c.gameSlug,
+		c.gameName,
+	)
+	if err != nil {
+		return fmt.Errorf("build game context: %w", err)
+	}
+
+	if err := w.WriteContext(gameContext); err != nil {
+		return err
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// Prepare game environment.
 	env := os.Environ()
 
 	if spty, _, ok := c.sess.Pty(); ok {
@@ -188,8 +225,8 @@ func (c *managedGameCommand) Run() error {
 
 	env = append(
 		env,
-		"ARCADE_SCORE_FILE="+c.scoreFile,
-		"ARCADE_CONTEXT_FILE="+c.contextFile,
+		"ARCADE_SCORE_FILE="+w.ScorePath(),
+		"ARCADE_CONTEXT_FILE="+w.ContextPath(),
 	)
 
 	id := rand.Text()
@@ -215,8 +252,10 @@ func (c *managedGameCommand) Run() error {
 		p.Info().PID,
 		binary,
 	)
+
 	defer func() {
 		p.Close()
+
 		log.Printf("game cleaned up: id=%s", id)
 	}()
 
@@ -238,10 +277,30 @@ func (c *managedGameCommand) Run() error {
 		result.Duration,
 	)
 
-	return result.Err
+	if result.Err != nil {
+		return result.Err
+	}
+
+	// Process has exited and finished writing its score.
+	score, err := w.ReadScore()
+	if err != nil {
+		return fmt.Errorf("read final game score: %w", err)
+	}
+
+	c.score = score
+
+	log.Printf(
+		"game score received: id=%s score=%d",
+		id,
+		score,
+	)
+
+	return nil
 }
 
-func (m *menuModel) launchGame(slug, gameName string) tea.Cmd {
+func (m *menuModel) launchGame(
+	slug, gameName string,
+) tea.Cmd {
 	if appLifecycle.IsShuttingDown() {
 		return func() tea.Msg {
 			return gameFinishedMsg{
@@ -250,6 +309,7 @@ func (m *menuModel) launchGame(slug, gameName string) tea.Cmd {
 			}
 		}
 	}
+
 	name, ok := gameBinaries[slug]
 	if !ok {
 		return func() tea.Msg {
@@ -275,57 +335,20 @@ func (m *menuModel) launchGame(slug, gameName string) tea.Cmd {
 		}
 	}
 
-	contextFile, ctxErr := writeGameContext(
-		m.session.Context(),
-		m.store,
-		m.user,
-		slug,
-		gameName,
-	)
-
-	if ctxErr != nil {
-		log.Printf("could not write game context: %v", ctxErr)
-		contextFile = ""
-	}
-
-	scoreFile := ""
-
-	if f, err := os.CreateTemp("", "arcade-score-*"); err == nil {
-		scoreFile = f.Name()
-		f.Close()
-		os.Remove(scoreFile)
-	}
-
 	cmd := &managedGameCommand{
-		sess:        m.session,
-		binary:      binary,
-		scoreFile:   scoreFile,
-		contextFile: contextFile,
+		sess:     m.session,
+		binary:   binary,
+		gameSlug: slug,
+		gameName: gameName,
+		store:    m.store,
+		user:     *m.user,
 	}
 
 	return tea.Exec(cmd, func(err error) tea.Msg {
-		score := 0
-
-		if scoreFile != "" {
-			if data, rerr := os.ReadFile(scoreFile); rerr == nil {
-				if v, perr := strconv.Atoi(
-					strings.TrimSpace(string(data)),
-				); perr == nil {
-					score = v
-				}
-			}
-
-			os.Remove(scoreFile)
-		}
-
-		if contextFile != "" {
-			os.Remove(contextFile)
-		}
-
 		return gameFinishedMsg{
 			err:      err,
 			gameSlug: slug,
-			score:    score,
+			score:    cmd.score,
 		}
 	})
 }
