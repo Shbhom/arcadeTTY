@@ -33,17 +33,30 @@ var (
 )
 
 func main() {
+	if err := run(); err != nil {
+		log.Printf("[server] fatal error: %v", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
 	addr := env("ARCADE_ADDR", ":22")
 	dbPath := env("ARCADE_DB", "arcade.db")
-	hostKeyPath := env("ARCADE_HOST_KEY", ".ssh/arcade_ed25519")
+	hostKeyPath := env(
+		"ARCADE_HOST_KEY",
+		".ssh/arcade_ed25519",
+	)
 
-	if err := os.MkdirAll(filepath.Dir(hostKeyPath), 0o700); err != nil {
-		log.Fatalf("host key directory: %v", err)
+	if err := os.MkdirAll(
+		filepath.Dir(hostKeyPath),
+		0o700,
+	); err != nil {
+		return fmt.Errorf("host key directory: %w", err)
 	}
 
 	store, err := OpenStore(dbPath)
 	if err != nil {
-		log.Fatalf("open database: %v", err)
+		return fmt.Errorf("open database: %w", err)
 	}
 	defer store.Close()
 
@@ -59,7 +72,7 @@ func main() {
 		),
 	)
 	if err != nil {
-		log.Fatalf("create server: %v", err)
+		return fmt.Errorf("create SSH server: %w", err)
 	}
 
 	signalCtx, stopSignals := signal.NotifyContext(
@@ -77,25 +90,23 @@ func main() {
 		serveDone <- server.ListenAndServe()
 	}()
 
+	var serveErr error
+
 	select {
 	case <-signalCtx.Done():
 		log.Println("[server] shutdown signal received")
-
 		stopSignals()
 
-		if err := shutdownServer(server); err != nil {
-			log.Printf("[server] shutdown error: %v", err)
-		}
-
 	case err := <-serveDone:
-		if err != nil && !errors.Is(err, ssh.ErrServerClosed) {
-			log.Printf("[server] listener error: %v", err)
-		}
-
-		if err := shutdownServer(server); err != nil {
-			log.Printf("[server] shutdown error: %v", err)
+		if err != nil &&
+			!errors.Is(err, ssh.ErrServerClosed) {
+			serveErr = fmt.Errorf("SSH listener: %w", err)
 		}
 	}
+
+	shutdownErr := shutdownServer(server)
+
+	return errors.Join(serveErr, shutdownErr)
 }
 
 func env(key, fallback string) string {
