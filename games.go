@@ -17,11 +17,10 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/ssh"
 	"github.com/creack/pty"
+	"github.com/shubhom/arcadeTTY/internal/lifecycle"
 	"github.com/shubhom/arcadeTTY/internal/process"
 	"github.com/shubhom/arcadeTTY/internal/terminal"
 )
-
-var gameProcessManager = process.NewManager()
 
 var gameBinaries = map[string]string{
 	"sharpshooter": "sharpshooter",
@@ -133,7 +132,25 @@ func (c *managedGameCommand) SetStdout(w io.Writer) {
 func (c *managedGameCommand) SetStderr(io.Writer) {}
 
 func (c *managedGameCommand) Run() error {
-	ctx := c.sess.Context()
+	release, err := appLifecycle.Acquire()
+	if err != nil {
+		return err
+	}
+
+	defer release()
+
+	ctx, cancel := context.WithCancel(c.sess.Context())
+	defer cancel()
+
+	stopShutdownWatcher := context.AfterFunc(
+		appLifecycle.Context(),
+		cancel,
+	)
+	defer stopShutdownWatcher()
+
+	if err := appLifecycle.Context().Err(); err != nil {
+		return err
+	}
 
 	if err := ctx.Err(); err != nil {
 		return err
@@ -225,6 +242,14 @@ func (c *managedGameCommand) Run() error {
 }
 
 func (m *menuModel) launchGame(slug, gameName string) tea.Cmd {
+	if appLifecycle.IsShuttingDown() {
+		return func() tea.Msg {
+			return gameFinishedMsg{
+				err:      lifecycle.ErrShuttingDown,
+				gameSlug: slug,
+			}
+		}
+	}
 	name, ok := gameBinaries[slug]
 	if !ok {
 		return func() tea.Msg {
