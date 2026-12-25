@@ -2,21 +2,26 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/ssh"
 	"github.com/creack/pty"
+	"github.com/shubhom/arcadeTTY/internal/process"
+	"github.com/shubhom/arcadeTTY/internal/terminal"
 )
+
+var gameProcessManager = process.NewManager()
 
 var gameBinaries = map[string]string{
 	"sharpshooter": "sharpshooter",
@@ -107,141 +112,191 @@ func writeGameContext(
 	return path, nil
 }
 
-// ----- PTY exec -----
-//
-// We open a PTY and explicitly assign the slave to cmd.Stdin/Stdout/Stderr
-// rather than using pty.Start. pty.Start silently leaves those fields as
-// pipes if tea.Exec has already set them, which is what caused the
-// "input and output are not both terminals" error from glonk.
-
-type ptyExecCommand struct {
+type managedGameCommand struct {
 	sess        ssh.Session
 	binary      string
 	scoreFile   string
 	contextFile string
+
+	stdin  io.Reader
+	stdout io.Writer
 }
 
-func (c *ptyExecCommand) SetStdin(io.Reader)  {}
-func (c *ptyExecCommand) SetStdout(io.Writer) {}
-func (c *ptyExecCommand) SetStderr(io.Writer) {}
+func (c *managedGameCommand) SetStdin(r io.Reader) {
+	c.stdin = r
+}
 
-func (c *ptyExecCommand) Run() error {
-	cmd := exec.Command(c.binary)
+func (c *managedGameCommand) SetStdout(w io.Writer) {
+	c.stdout = w
+}
+
+func (c *managedGameCommand) SetStderr(io.Writer) {}
+
+func (c *managedGameCommand) Run() error {
+	ctx := c.sess.Context()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	sessionPTY, ok := c.stdin.(*os.File)
+	if !ok {
+		return errors.New("native terminal input is required")
+	}
+
+	outputPTY, ok := c.stdout.(*os.File)
+	if !ok || outputPTY != sessionPTY {
+		return errors.New("shared native terminal is required")
+	}
+
+	if c.sess.EmulatedPty() {
+		return errors.New("emulated PTY is not supported")
+	}
+
+	size, err := pty.GetsizeFull(sessionPTY)
+	if err != nil {
+		return fmt.Errorf("read terminal size: %w", err)
+	}
+
+	binary, err := filepath.Abs(c.binary)
+	if err != nil {
+		return fmt.Errorf("resolve game binary: %w", err)
+	}
 
 	env := os.Environ()
-	env = append(env, c.sess.Environ()...)
+
 	if spty, _, ok := c.sess.Pty(); ok {
 		env = append(env, "TERM="+spty.Term)
 	}
-	if c.scoreFile != "" {
-		env = append(env, "ARCADE_SCORE_FILE="+c.scoreFile)
-	}
-	if c.contextFile != "" {
-		env = append(env, "ARCADE_CONTEXT_FILE="+c.contextFile)
-	}
-	cmd.Env = env
 
-	ptmx, tty, err := pty.Open()
+	env = append(
+		env,
+		"ARCADE_SCORE_FILE="+c.scoreFile,
+		"ARCADE_CONTEXT_FILE="+c.contextFile,
+	)
+
+	id := rand.Text()
+
+	p, err := gameProcessManager.Start(
+		ctx,
+		process.Config{
+			ID:          id,
+			Binary:      binary,
+			Env:         env,
+			Rows:        size.Rows,
+			Cols:        size.Cols,
+			GracePeriod: 3 * time.Second,
+		},
+	)
 	if err != nil {
-		return err
-	}
-	defer ptmx.Close()
-	defer tty.Close()
-
-	cmd.Stdin = tty
-	cmd.Stdout = tty
-	cmd.Stderr = tty
-
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Setsid:  true,
-		Setctty: true,
+		return fmt.Errorf("start game: %w", err)
 	}
 
-	if spty, _, ok := c.sess.Pty(); ok {
-		_ = pty.Setsize(ptmx, &pty.Winsize{
-			Rows: uint16(spty.Window.Height),
-			Cols: uint16(spty.Window.Width),
-		})
-	}
-
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-
-	go func() {
-		_, _ = io.Copy(ptmx, c.sess)
+	log.Printf(
+		"game started: id=%s pid=%d binary=%s",
+		id,
+		p.Info().PID,
+		binary,
+	)
+	defer func() {
+		p.Close()
+		log.Printf("game cleaned up: id=%s", id)
 	}()
 
-	_, copyErr := io.Copy(c.sess, ptmx)
-	if copyErr != nil {
-		ptmx.Close()
+	bridge, err := terminal.NewBridge(sessionPTY, p)
+	if err != nil {
+		return fmt.Errorf("create terminal bridge: %w", err)
 	}
 
-	return cmd.Wait()
+	if err := bridge.Run(ctx); err != nil {
+		return fmt.Errorf("terminal bridge: %w", err)
+	}
+
+	result := p.Wait()
+
+	log.Printf(
+		"game exited: id=%s code=%d duration=%s",
+		id,
+		result.ExitCode,
+		result.Duration,
+	)
+
+	return result.Err
 }
 
-// launchGame is a method on menuModel because it needs the store, user,
-// and session. It builds the context file, sets up the PTY exec, and
-// cleans up both temp files after the game exits.
 func (m *menuModel) launchGame(slug, gameName string) tea.Cmd {
 	name, ok := gameBinaries[slug]
 	if !ok {
 		return func() tea.Msg {
 			return gameFinishedMsg{
-				err:      errors.New("no game binary registered for slug: " + slug),
+				err: errors.New(
+					"no game binary registered for slug: " + slug,
+				),
 				gameSlug: slug,
 			}
 		}
 	}
 
 	binary := gameBinaryPath(name)
+
 	if _, err := os.Stat(binary); err != nil {
 		return func() tea.Msg {
 			return gameFinishedMsg{
-				err:      errors.New("game binary not found: " + binary),
+				err: errors.New(
+					"game binary not found: " + binary,
+				),
 				gameSlug: slug,
 			}
 		}
 	}
 
 	contextFile, ctxErr := writeGameContext(
-		context.Background(),
+		m.session.Context(),
 		m.store,
 		m.user,
 		slug,
 		gameName,
 	)
+
 	if ctxErr != nil {
 		log.Printf("could not write game context: %v", ctxErr)
 		contextFile = ""
 	}
 
 	scoreFile := ""
+
 	if f, err := os.CreateTemp("", "arcade-score-*"); err == nil {
 		scoreFile = f.Name()
 		f.Close()
 		os.Remove(scoreFile)
 	}
 
-	cmd := &ptyExecCommand{
+	cmd := &managedGameCommand{
 		sess:        m.session,
 		binary:      binary,
 		scoreFile:   scoreFile,
 		contextFile: contextFile,
 	}
+
 	return tea.Exec(cmd, func(err error) tea.Msg {
 		score := 0
+
 		if scoreFile != "" {
 			if data, rerr := os.ReadFile(scoreFile); rerr == nil {
-				if v, perr := strconv.Atoi(strings.TrimSpace(string(data))); perr == nil {
+				if v, perr := strconv.Atoi(
+					strings.TrimSpace(string(data)),
+				); perr == nil {
 					score = v
 				}
-				os.Remove(scoreFile)
 			}
+
+			os.Remove(scoreFile)
 		}
+
 		if contextFile != "" {
 			os.Remove(contextFile)
 		}
+
 		return gameFinishedMsg{
 			err:      err,
 			gameSlug: slug,

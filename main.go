@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
@@ -17,6 +18,7 @@ import (
 	"charm.land/wish/v2/activeterm"
 	"charm.land/wish/v2/bubbletea"
 	"charm.land/wish/v2/logging"
+	"github.com/shubhom/arcadeTTY/internal/process"
 	gossh "golang.org/x/crypto/ssh"
 )
 
@@ -29,6 +31,8 @@ func main() {
 	addr := env("ARCADE_ADDR", ":22")
 	dbPath := env("ARCADE_DB", "arcade.db")
 	hostKeyPath := env("ARCADE_HOST_KEY", ".ssh/arcade_ed25519")
+
+	var _ = process.NewManager()
 
 	// Wish can generate the host key if missing, but the parent
 	// directory must exist.
@@ -49,6 +53,7 @@ func main() {
 		// Password auth is not configured. Only public-key auth is allowed.
 		wish.WithPublicKeyAuth(publicKeyAuth),
 
+		ssh.AllocatePty(),
 		// Middleware order:
 		// last one executes first, so logging -> activeterm -> Bubble Tea.
 		wish.WithMiddleware(
@@ -106,6 +111,18 @@ func publicKeyAuth(ctx ssh.Context, key ssh.PublicKey) bool {
 
 func teaHandler(store *Store) bubbletea.Handler {
 	return func(sess ssh.Session) (tea.Model, []tea.ProgramOption) {
+		// Temporary debug logging for native PTY verification.
+		terminal, _, accepted := sess.Pty()
+
+		fmt.Printf(
+			"[PTY] accepted=%t emulated=%t term=%s size=%dx%d\n",
+			accepted,
+			sess.EmulatedPty(),
+			terminal.Term,
+			terminal.Window.Width,
+			terminal.Window.Height,
+		)
+
 		fingerprint, _ := sess.Context().Value(fingerprintKey).(string)
 		authorizedKey, _ := sess.Context().Value(authorizedKeyKey).(string)
 
@@ -133,12 +150,11 @@ func teaHandler(store *Store) bubbletea.Handler {
 		}
 
 		if user == nil {
-			// New key: ask for a display username.
 			return newOnboardingModel(store, fingerprint, authorizedKey, sess),
 				bubbletea.MakeOptions(sess)
 		}
 
-		// Existing key: go straight to the game menu.
-		return newMenuModel(store, user, sess), bubbletea.MakeOptions(sess)
+		return newMenuModel(store, user, sess),
+			bubbletea.MakeOptions(sess)
 	}
 }
