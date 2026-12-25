@@ -6,6 +6,7 @@ import (
 	"os/exec"
 
 	"github.com/creack/pty"
+	"golang.org/x/sys/unix"
 )
 
 // startPTY starts a process inside a pseudo-terminal.
@@ -36,7 +37,8 @@ func startPTY(
 	return master, nil
 }
 
-// resizePTY updates the dimensions of a running PTY.
+// resizePTY updates the dimensions of a running PTY
+// while protecting the descriptor against concurrent closure.
 func resizePTY(
 	master *os.File,
 	rows, cols uint16,
@@ -49,13 +51,30 @@ func resizePTY(
 		return fmt.Errorf("invalid terminal dimensions")
 	}
 
-	err := pty.Setsize(master, &pty.Winsize{
-		Rows: rows,
-		Cols: cols,
+	raw, err := master.SyscallConn()
+	if err != nil {
+		return fmt.Errorf("access PTY: %w", err)
+	}
+
+	var resizeErr error
+
+	err = raw.Control(func(fd uintptr) {
+		resizeErr = unix.IoctlSetWinsize(
+			int(fd),
+			unix.TIOCSWINSZ,
+			&unix.Winsize{
+				Row: rows,
+				Col: cols,
+			},
+		)
 	})
 
 	if err != nil {
-		return fmt.Errorf("resize PTY: %w", err)
+		return fmt.Errorf("access PTY descriptor: %w", err)
+	}
+
+	if resizeErr != nil {
+		return fmt.Errorf("resize PTY: %w", resizeErr)
 	}
 
 	return nil
