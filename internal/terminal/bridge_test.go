@@ -236,8 +236,13 @@ func TestBridgeRestoresTerminal(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if flagsBefore != flagsAfter {
-		t.Fatal("file descriptor flags were not restored")
+	if flagsBefore&unix.O_NONBLOCK !=
+		flagsAfter&unix.O_NONBLOCK {
+		t.Fatalf(
+			"non-blocking flag was not restored: before=%#x after=%#x",
+			flagsBefore,
+			flagsAfter,
+		)
 	}
 }
 

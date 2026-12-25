@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/charmbracelet/x/term"
-	"github.com/creack/pty"
 	"github.com/shubhom/arcadeTTY/internal/process"
 	"golang.org/x/sys/unix"
 )
@@ -80,8 +79,32 @@ func retryable(err error) bool {
 }
 
 func (b *Bridge) Run(ctx context.Context) (runErr error) {
-	sessionFD := int(b.session.Fd())
-	gameFD := int(b.process.PTY().Fd())
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// Acquire an independently owned session descriptor.
+	session, err := DuplicateDescriptor(b.session)
+	if err != nil {
+		return fmt.Errorf("duplicate session terminal: %w", err)
+	}
+
+	defer func() {
+		runErr = errors.Join(runErr, session.Close())
+	}()
+
+	// Acquire an independently owned game descriptor.
+	game, err := DuplicateDescriptor(b.process.PTY())
+	if err != nil {
+		return fmt.Errorf("duplicate game terminal: %w", err)
+	}
+
+	defer func() {
+		runErr = errors.Join(runErr, game.Close())
+	}()
+
+	sessionFD := session.FD()
+	gameFD := game.FD()
 
 	// Preserve and restore the session terminal mode.
 	oldState, err := term.MakeRaw(uintptr(sessionFD))
@@ -96,6 +119,7 @@ func (b *Bridge) Run(ctx context.Context) (runErr error) {
 		)
 	}()
 
+	// Enable non-blocking session I/O.
 	restoreSession, err := enableNonBlocking(sessionFD)
 	if err != nil {
 		return fmt.Errorf("configure session terminal: %w", err)
@@ -105,6 +129,7 @@ func (b *Bridge) Run(ctx context.Context) (runErr error) {
 		runErr = errors.Join(runErr, restoreSession())
 	}()
 
+	// Enable non-blocking game I/O.
 	restoreGame, err := enableNonBlocking(gameFD)
 	if err != nil {
 		return fmt.Errorf("configure game terminal: %w", err)
@@ -296,15 +321,27 @@ func consume(buffer []byte, n int) []byte {
 	return buffer[:len(buffer)-n]
 }
 
-func (b *Bridge) SyncSize() error {
-	size, err := pty.GetsizeFull(b.session)
+func (b *Bridge) SyncSize() (syncErr error) {
+	session, err := DuplicateDescriptor(b.session)
+	if err != nil {
+		return fmt.Errorf("duplicate session terminal: %w", err)
+	}
+
+	defer func() {
+		syncErr = errors.Join(syncErr, session.Close())
+	}()
+
+	size, err := unix.IoctlGetWinsize(
+		session.FD(),
+		unix.TIOCGWINSZ,
+	)
 	if err != nil {
 		return fmt.Errorf("read session size: %w", err)
 	}
 
-	if size.Rows == 0 || size.Cols == 0 {
+	if size.Row == 0 || size.Col == 0 {
 		return nil
 	}
 
-	return b.process.Resize(size.Rows, size.Cols)
+	return b.process.Resize(size.Row, size.Col)
 }
