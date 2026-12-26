@@ -26,12 +26,13 @@ type Config struct {
 
 // Info represents a read-only snapshot of a managed process.
 type Info struct {
-	ID        string
-	PID       int
-	State     State
-	StartedAt time.Time
-	ExitedAt  time.Time
-	ExitCode  int
+	ID           string
+	PID          int
+	State        State
+	CleanupState CleanupState
+	StartedAt    time.Time
+	ExitedAt     time.Time
+	ExitCode     int
 }
 
 // Result represents the outcome of a process execution.
@@ -40,3 +41,12 @@ type Result struct {
 	Duration time.Duration
 	Err      error
 }
+
+type CleanupState string
+
+const (
+	CleanupPending   CleanupState = "pending"
+	CleanupRunning   CleanupState = "running"
+	CleanupFailed    CleanupState = "failed"
+	CleanupSucceeded CleanupState = "succeeded"
+)

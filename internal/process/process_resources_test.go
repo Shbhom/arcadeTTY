@@ -1094,3 +1094,133 @@ func TestProcessResourceConcurrentCloseFailure(t *testing.T) {
 		t.Fatal("cleanup attempt was not published")
 	}
 }
+
+func TestProcessResourceCleanupState(t *testing.T) {
+	tests := []struct {
+		name     string
+		closeErr error
+		want     CleanupState
+	}{
+		{
+			name: "successful cleanup",
+			want: CleanupSucceeded,
+		},
+		{
+			name:     "failed cleanup",
+			closeErr: errors.New("resource cleanup failed"),
+			want:     CleanupFailed,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			group := &recordingResourceGroup{
+				closeErr: tt.closeErr,
+			}
+
+			controller := &recordingResourceController{
+				group: group,
+			}
+
+			ctx, cancel := context.WithTimeout(
+				context.Background(),
+				5*time.Second,
+			)
+			defer cancel()
+
+			p, err := startWithController(
+				ctx,
+				Config{
+					ID:     "cleanup-state-test",
+					Binary: "/bin/sh",
+					Args:   []string{"-c", "exit 0"},
+				},
+				controller,
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			t.Cleanup(func() {
+				_ = p.Close()
+			})
+
+			if got := p.Info().CleanupState; got != CleanupPending {
+				t.Fatalf(
+					"initial cleanup state: got %q, want %q",
+					got,
+					CleanupPending,
+				)
+			}
+
+			if _, err := p.WaitContext(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			// Process exit must not imply resource cleanup.
+			info := p.Info()
+
+			if info.State != StateExited {
+				t.Fatalf("unexpected process state: %q", info.State)
+			}
+
+			if info.CleanupState != CleanupPending {
+				t.Fatalf(
+					"cleanup state after exit: %q",
+					info.CleanupState,
+				)
+			}
+
+			err = p.Close()
+
+			if !errors.Is(err, tt.closeErr) {
+				t.Fatalf(
+					"unexpected cleanup result: %v",
+					err,
+				)
+			}
+
+			select {
+			case <-p.CleanupDone():
+			default:
+				t.Fatal("cleanup completion was not published")
+			}
+
+			info = p.Info()
+
+			if info.CleanupState != tt.want {
+				t.Fatalf(
+					"final cleanup state: got %q, want %q",
+					info.CleanupState,
+					tt.want,
+				)
+			}
+
+			if info.State != StateExited {
+				t.Fatalf(
+					"cleanup changed process state: %q",
+					info.State,
+				)
+			}
+
+			// Repeated Close calls must preserve the
+			// existing cleanup result and state.
+			for i := 0; i < 10; i++ {
+				if err := p.Close(); !errors.Is(err, tt.closeErr) {
+					t.Fatalf("repeated cleanup: %v", err)
+				}
+
+				if got := p.Info().CleanupState; got != tt.want {
+					t.Fatalf("cleanup state changed: %q", got)
+				}
+			}
+
+			if group.closeCalls != 1 {
+				t.Fatalf(
+					"expected one cleanup attempt, got %d",
+					group.closeCalls,
+				)
+			}
+		})
+	}
+}

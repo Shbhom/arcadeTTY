@@ -122,9 +122,10 @@ func startWithController(
 		done:          make(chan struct{}),
 		cleanupDone:   make(chan struct{}),
 		info: Info{
-			ID:       cfg.ID,
-			State:    StateStarting,
-			ExitCode: -1,
+			ID:           cfg.ID,
+			State:        StateStarting,
+			CleanupState: CleanupPending,
+			ExitCode:     -1,
 		},
 	}
 
@@ -329,7 +330,17 @@ func (p *Process) Resize(rows, cols uint16) error {
 // Close after a normal process exit.
 func (p *Process) Close() error {
 	p.closeOnce.Do(func() {
-		defer close(p.cleanupDone)
+		p.setCleanupState(CleanupRunning)
+
+		defer func() {
+			if p.closeErr != nil {
+				p.setCleanupState(CleanupFailed)
+			} else {
+				p.setCleanupState(CleanupSucceeded)
+			}
+
+			close(p.cleanupDone)
+		}()
 
 		stopErr := p.Stop()
 
@@ -475,4 +486,11 @@ func (p *Process) closeResourceGroup(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+func (p *Process) setCleanupState(state CleanupState) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.info.CleanupState = state
 }
