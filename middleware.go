@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"log"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/ssh"
 	"charm.land/wish/v2"
 	"charm.land/wish/v2/bubbletea"
+	"github.com/creack/pty"
 )
 
 func sessionAdmissionMiddleware() wish.Middleware {
@@ -29,9 +31,10 @@ func sessionAdmissionMiddleware() wish.Middleware {
 func managedTeaMiddleware(handler bubbletea.Handler) wish.Middleware {
 	return func(next ssh.Handler) ssh.Handler {
 		return func(sess ssh.Session) {
-			_, windowChanges, accepted := sess.Pty()
-			if !accepted {
-				wish.Fatalln(sess, "No active terminal.")
+			sessionPTY, _, accepted := sess.Pty()
+
+			if !accepted || sess.EmulatedPty() || sessionPTY.Slave == nil {
+				wish.Fatalln(sess, "Native terminal required.")
 				return
 			}
 
@@ -67,20 +70,37 @@ func managedTeaMiddleware(handler bubbletea.Handler) wish.Middleware {
 			go func() {
 				defer close(resizeDone)
 
+				ticker := time.NewTicker(100 * time.Millisecond)
+				defer ticker.Stop()
+
+				var lastWidth, lastHeight int
+
 				for {
 					select {
 					case <-ctx.Done():
 						return
 
-					case window, ok := <-windowChanges:
-						if !ok {
-							return
+					case <-ticker.C:
+						rows, cols, err := pty.Getsize(sessionPTY.Slave)
+						if err != nil {
+							continue
+						}
+
+						if rows <= 0 || cols <= 0 {
+							continue
+						}
+
+						if cols == lastWidth && rows == lastHeight {
+							continue
 						}
 
 						program.Send(tea.WindowSizeMsg{
-							Width:  window.Width,
-							Height: window.Height,
+							Width:  cols,
+							Height: rows,
 						})
+
+						lastWidth = cols
+						lastHeight = rows
 					}
 				}
 			}()

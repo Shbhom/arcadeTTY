@@ -18,6 +18,7 @@ const (
 	bridgeBufferSize = 32 * 1024
 	pollTimeout      = 25 // milliseconds
 	drainTimeout     = 500 * time.Millisecond
+	resizeInterval   = 100 * time.Millisecond
 )
 
 type Bridge struct {
@@ -156,6 +157,9 @@ func (b *Bridge) forward(
 	var exited, gameEOF, gameHungUp bool
 	var drainDeadline time.Time
 
+	var lastSize unix.Winsize
+	var nextResizeCheck time.Time
+
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -167,6 +171,20 @@ func (b *Bridge) forward(
 				exited = true
 				input = input[:0]
 			default:
+			}
+		}
+
+		if !exited && !gameEOF && !gameHungUp {
+			now := time.Now()
+
+			if !now.Before(nextResizeCheck) {
+				nextResizeCheck = now.Add(resizeInterval)
+
+				_ = syncGameSize(
+					sessionFD,
+					gameFD,
+					&lastSize,
+				)
 			}
 		}
 
@@ -469,4 +487,38 @@ func readBridgeBytes(
 	}
 
 	return received
+}
+
+func syncGameSize(
+	sessionFD, gameFD int,
+	lastSize *unix.Winsize,
+) error {
+	size, err := unix.IoctlGetWinsize(
+		sessionFD,
+		unix.TIOCGWINSZ,
+	)
+	if err != nil {
+		return err
+	}
+
+	if size.Row == 0 || size.Col == 0 {
+		return nil
+	}
+
+	if size.Row == lastSize.Row &&
+		size.Col == lastSize.Col {
+		return nil
+	}
+
+	if err := unix.IoctlSetWinsize(
+		gameFD,
+		unix.TIOCSWINSZ,
+		size,
+	); err != nil {
+		return err
+	}
+
+	*lastSize = *size
+
+	return nil
 }
