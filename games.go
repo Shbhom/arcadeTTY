@@ -114,6 +114,42 @@ func (c *managedGameCommand) SetStdout(w io.Writer) {
 
 func (c *managedGameCommand) SetStderr(io.Writer) {}
 
+func finalizeGame(
+	run func() error,
+	closeProcess func() error,
+	readScore func() (int, error),
+) (score int, runErr error) {
+	cleanupAttempted := false
+
+	defer func() {
+		if cleanupAttempted {
+			return
+		}
+
+		runErr = errors.Join(runErr, closeProcess())
+	}()
+
+	if err := run(); err != nil {
+		return 0, err
+	}
+
+	cleanupAttempted = true
+
+	if err := closeProcess(); err != nil {
+		return 0, err
+	}
+
+	score, err := readScore()
+	if err != nil {
+		return 0, fmt.Errorf(
+			"read final game score: %w",
+			err,
+		)
+	}
+
+	return score, nil
+}
+
 func (c *managedGameCommand) Run() (runErr error) {
 	release, err := appLifecycle.Acquire()
 	if err != nil {
@@ -239,46 +275,49 @@ func (c *managedGameCommand) Run() (runErr error) {
 		p.Info().PID,
 		binary,
 	)
+	score, err := finalizeGame(
+		func() error {
+			bridge, err := terminal.NewBridge(sessionPTY, p)
+			if err != nil {
+				return fmt.Errorf(
+					"create terminal bridge: %w",
+					err,
+				)
+			}
 
-	defer func() {
-		if err := p.Close(); err != nil {
-			runErr = errors.Join(
-				runErr,
-				fmt.Errorf(
+			if err := bridge.Run(ctx); err != nil {
+				return fmt.Errorf(
+					"terminal bridge: %w",
+					err,
+				)
+			}
+
+			result := p.Wait()
+
+			log.Printf(
+				"game exited: id=%s code=%d duration=%s",
+				id,
+				result.ExitCode,
+				result.Duration,
+			)
+
+			return result.Err
+		},
+		func() error {
+			if err := p.Close(); err != nil {
+				return fmt.Errorf(
 					"cleanup game process %s: %w",
 					p.Info().ID,
 					err,
-				),
-			)
-		}
-	}()
+				)
+			}
 
-	bridge, err := terminal.NewBridge(sessionPTY, p)
-	if err != nil {
-		return fmt.Errorf("create terminal bridge: %w", err)
-	}
-
-	if err := bridge.Run(ctx); err != nil {
-		return fmt.Errorf("terminal bridge: %w", err)
-	}
-
-	result := p.Wait()
-
-	log.Printf(
-		"game exited: id=%s code=%d duration=%s",
-		id,
-		result.ExitCode,
-		result.Duration,
+			return nil
+		},
+		w.ReadScore,
 	)
-
-	if result.Err != nil {
-		return result.Err
-	}
-
-	// Process has exited and finished writing its score.
-	score, err := w.ReadScore()
 	if err != nil {
-		return fmt.Errorf("read final game score: %w", err)
+		return err
 	}
 
 	c.score = score
