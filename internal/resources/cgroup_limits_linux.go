@@ -76,3 +76,59 @@ func verifyAggregateLimits(root string, limits Limits) error {
 
 	return nil
 }
+
+func applyGameLimits(dir string, limits Limits) error {
+	if err := limits.Validate(); err != nil {
+		return fmt.Errorf("invalid game limits: %w", err)
+	}
+
+	const maxInt64 = int64(1<<63 - 1)
+
+	if limits.CPUQuotaPercent > maxInt64/(cpuPeriodMicros/100) {
+		return fmt.Errorf("CPU quota exceeds supported range")
+	}
+
+	quota := limits.CPUQuotaPercent * (cpuPeriodMicros / 100)
+
+	settings := []struct {
+		name  string
+		value string
+	}{
+		{
+			"cpu.max",
+			fmt.Sprintf("%d %d", quota, cpuPeriodMicros),
+		},
+		{
+			"memory.high",
+			strconv.FormatInt(limits.MemoryHighBytes, 10),
+		},
+		{
+			"memory.max",
+			strconv.FormatInt(limits.MemoryMaxBytes, 10),
+		},
+		{
+			"memory.swap.max",
+			strconv.FormatInt(limits.SwapMaxBytes, 10),
+		},
+		{
+			"pids.max",
+			strconv.FormatInt(limits.TasksMax, 10),
+		},
+		{
+			"memory.oom.group",
+			"1",
+		},
+	}
+
+	for _, setting := range settings {
+		if err := writeCgroupFile(
+			dir,
+			setting.name,
+			setting.value,
+		); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
