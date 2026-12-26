@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+
+	"github.com/shubhom/arcadeTTY/internal/resources"
 )
 
 var (
@@ -16,14 +18,35 @@ var (
 type Manager struct {
 	mu sync.RWMutex
 
-	processes map[string]*Process
-	closed    bool
+	processes  map[string]*Process
+	closed     bool
+	controller resources.Controller
 }
 
+// NewManager creates a manager for development and testing.
+// It does not enforce operating-system resource limits.
 func NewManager() *Manager {
 	return &Manager{
-		processes: make(map[string]*Process),
+		processes:  make(map[string]*Process),
+		controller: resources.NewDevelopmentController(),
 	}
+}
+
+// NewManagerWithController creates a manager with an
+// explicitly configured resource controller.
+func NewManagerWithController(
+	controller resources.Controller,
+) (*Manager, error) {
+	if controller == nil {
+		return nil, fmt.Errorf(
+			"resource controller is required",
+		)
+	}
+
+	return &Manager{
+		processes:  make(map[string]*Process),
+		controller: controller,
+	}, nil
 }
 
 func (m *Manager) Start(
