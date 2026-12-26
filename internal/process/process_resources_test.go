@@ -3,7 +3,9 @@ package process
 import (
 	"context"
 	"errors"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -42,8 +44,10 @@ type recordingResourceGroup struct {
 	attachedCommand *exec.Cmd
 	attachedStarted bool
 
-	attachErr error
-	closeErr  error
+	attachErr       error
+	closeErr        error
+	onAttach        func()
+	closeContextErr error
 }
 
 func (g *recordingResourceGroup) Attach(
@@ -52,6 +56,10 @@ func (g *recordingResourceGroup) Attach(
 	g.attachCalls++
 	g.attachedCommand = cmd
 	g.attachedStarted = cmd.Process != nil
+
+	if g.onAttach != nil {
+		g.onAttach()
+	}
 
 	return g.attachErr
 }
@@ -64,6 +72,8 @@ func (g *recordingResourceGroup) Close(
 	ctx context.Context,
 ) error {
 	g.closeCalls++
+	g.closeContextErr = ctx.Err()
+
 	return g.closeErr
 }
 
@@ -222,5 +232,228 @@ func TestProcessResourceAttachmentFailure(t *testing.T) {
 
 	if manager.Count() != 0 {
 		t.Fatal("failed process was registered")
+	}
+}
+
+func TestProcessResourceFailedExecutable(t *testing.T) {
+	dir := t.TempDir()
+
+	nonExecutable := filepath.Join(dir, "non-executable")
+
+	if err := os.WriteFile(
+		nonExecutable,
+		[]byte("#!/bin/sh\nexit 0\n"),
+		0600,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name   string
+		binary string
+	}{
+		{
+			name:   "missing_binary",
+			binary: filepath.Join(dir, "missing"),
+		},
+		{
+			name:   "non_executable_binary",
+			binary: nonExecutable,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			group := &recordingResourceGroup{}
+
+			controller := &recordingResourceController{
+				group: group,
+			}
+
+			manager, err := NewManagerWithController(controller)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			p, err := manager.Start(
+				context.Background(),
+				Config{
+					ID:     "failed-executable",
+					Binary: tt.binary,
+				},
+			)
+
+			if err == nil {
+				t.Fatal("expected process startup failure")
+			}
+
+			if p != nil {
+				_ = p.Close()
+				t.Fatal("failed startup returned a process")
+			}
+
+			if controller.createCalls != 1 {
+				t.Fatal("expected one resource allocation")
+			}
+
+			if group.attachCalls != 1 {
+				t.Fatal("expected one resource attachment")
+			}
+
+			if group.closeCalls != 1 {
+				t.Fatal("resource group was not rolled back")
+			}
+
+			if group.closeContextErr != nil {
+				t.Fatal("rollback received an invalid context")
+			}
+
+			if group.attachedCommand.Process != nil {
+				t.Fatal("unexpected started process")
+			}
+
+			if manager.Count() != 0 {
+				t.Fatal("failed process was registered")
+			}
+		})
+	}
+}
+
+func TestProcessResourceCancelledBeforeStartup(t *testing.T) {
+	group := &recordingResourceGroup{}
+
+	controller := &recordingResourceController{
+		group: group,
+	}
+
+	manager, err := NewManagerWithController(controller)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	p, err := manager.Start(ctx, Config{
+		ID:     "cancelled-game",
+		Binary: "/bin/true",
+	})
+
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if p != nil {
+		t.Fatal("cancelled startup returned a process")
+	}
+
+	if controller.createCalls != 0 {
+		t.Fatal("resources allocated after cancellation")
+	}
+
+	if group.attachCalls != 0 || group.closeCalls != 0 {
+		t.Fatal("unexpected resource group operations")
+	}
+
+	if manager.Count() != 0 {
+		t.Fatal("cancelled process was registered")
+	}
+}
+
+func TestProcessResourceCancelledDuringAttachment(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	group := &recordingResourceGroup{
+		onAttach: cancel,
+	}
+
+	controller := &recordingResourceController{
+		group: group,
+	}
+
+	manager, err := NewManagerWithController(controller)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p, err := manager.Start(ctx, Config{
+		ID:     "cancelled-attachment",
+		Binary: "/bin/true",
+	})
+
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if p != nil {
+		t.Fatal("cancelled startup returned a process")
+	}
+
+	if group.attachCalls != 1 {
+		t.Fatal("expected one attachment")
+	}
+
+	if group.closeCalls != 1 {
+		t.Fatal("resource group was not rolled back")
+	}
+
+	if group.closeContextErr != nil {
+		t.Fatal("rollback inherited cancelled context")
+	}
+
+	if group.attachedCommand.Process != nil {
+		t.Fatal("process started despite cancellation")
+	}
+
+	if manager.Count() != 0 {
+		t.Fatal("cancelled process was registered")
+	}
+}
+
+func TestProcessResourceRollbackFailure(t *testing.T) {
+	attachErr := errors.New("attachment failed")
+	rollbackErr := errors.New("resource rollback failed")
+
+	group := &recordingResourceGroup{
+		attachErr: attachErr,
+		closeErr:  rollbackErr,
+	}
+
+	controller := &recordingResourceController{
+		group: group,
+	}
+
+	manager, err := NewManagerWithController(controller)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p, err := manager.Start(
+		context.Background(),
+		Config{
+			ID:     "rollback-failure",
+			Binary: "/bin/true",
+		},
+	)
+
+	if p != nil {
+		t.Fatal("failed startup returned a process")
+	}
+
+	if !errors.Is(err, attachErr) {
+		t.Fatal("original startup error was lost")
+	}
+
+	if !errors.Is(err, rollbackErr) {
+		t.Fatal("rollback error was lost")
+	}
+
+	if group.closeCalls != 1 {
+		t.Fatal("rollback was not attempted")
+	}
+
+	if group.attachedCommand.Process != nil {
+		t.Fatal("command started despite attachment failure")
 	}
 }
