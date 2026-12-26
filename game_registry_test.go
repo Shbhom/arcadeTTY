@@ -362,6 +362,9 @@ func TestResolveGameBinaryOwnershipPolicy(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
+			if err := os.Chmod(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
 
 			t.Setenv("ARCADE_ENV", tt.env)
 			t.Setenv("ARCADE_GAMES_DIR", dir)
