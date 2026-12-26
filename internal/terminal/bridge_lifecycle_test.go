@@ -5,10 +5,13 @@ import (
 	"context"
 	"errors"
 	"os"
+	"runtime"
+	"runtime/pprof"
 	"testing"
 	"time"
 
 	"github.com/charmbracelet/x/term"
+	"github.com/shubhom/arcadeTTY/internal/testutil"
 	"golang.org/x/sys/unix"
 )
 
@@ -403,7 +406,7 @@ func countOpenDescriptors(t *testing.T) int {
 	return 0
 }
 
-func TestBridgeDescriptorLeaks(t *testing.T) {
+func TestBridgeResourceLeaks(t *testing.T) {
 	runCycle := func(t *testing.T) {
 		_, slave := openTestPTY(t)
 
@@ -426,7 +429,9 @@ func TestBridgeDescriptorLeaks(t *testing.T) {
 
 		// Exercise the partial initialization failure
 		// path as well.
-		p.Close()
+		if err := p.Close(); err != nil {
+			t.Fatal(err)
+		}
 
 		if err := bridge.Run(ctx); err == nil {
 			t.Fatal("expected initialization failure")
@@ -436,29 +441,83 @@ func TestBridgeDescriptorLeaks(t *testing.T) {
 	// Warm up runtime resources before taking the baseline.
 	t.Run("warmup", runCycle)
 
-	before := countOpenDescriptors(t)
+	// Warm up runtime resources.
+	for i := 0; i < 5; i++ {
+		if !t.Run("warmup", runCycle) {
+			t.Fatal("warmup failed")
+		}
+	}
 
-	for i := 0; i < 50; i++ {
+	runtime.GC()
+
+	before := testutil.Snapshot(t)
+
+	const cycles = 100
+
+	for i := 0; i < cycles; i++ {
 		if !t.Run("cycle", runCycle) {
 			t.Fatal("bridge execution cycle failed")
 		}
 	}
 
-	after := countOpenDescriptors(t)
-
-	t.Logf(
-		"descriptor count: before=%d after=%d delta=%d",
-		before,
-		after,
-		after-before,
+	settled := testutil.WaitUntil(
+		3*time.Second,
+		func() bool {
+			return runtime.NumGoroutine() <= before.Goroutines
+		},
 	)
 
-	// Allow minor runtime descriptor fluctuations.
-	if after > before+2 {
-		t.Fatalf(
+	runtime.GC()
+
+	after := testutil.Snapshot(t)
+
+	t.Logf("execution cycles: %d", cycles)
+
+	t.Logf(
+		"descriptors: before=%d after=%d delta=%d",
+		before.Descriptors,
+		after.Descriptors,
+		after.Descriptors-before.Descriptors,
+	)
+
+	t.Logf(
+		"goroutines: before=%d after=%d delta=%d",
+		before.Goroutines,
+		after.Goroutines,
+		after.Goroutines-before.Goroutines,
+	)
+
+	t.Logf(
+		"heap allocation: before=%d after=%d delta=%d bytes",
+		before.HeapAlloc,
+		after.HeapAlloc,
+		int64(after.HeapAlloc)-int64(before.HeapAlloc),
+	)
+
+	t.Logf(
+		"heap objects: before=%d after=%d delta=%d",
+		before.HeapObjects,
+		after.HeapObjects,
+		int64(after.HeapObjects)-int64(before.HeapObjects),
+	)
+
+	if after.Descriptors > before.Descriptors+2 {
+		t.Errorf(
 			"possible descriptor leak: before=%d after=%d",
-			before,
-			after,
+			before.Descriptors,
+			after.Descriptors,
+		)
+	}
+
+	if !settled || after.Goroutines > before.Goroutines {
+		if profile := pprof.Lookup("goroutine"); profile != nil {
+			_ = profile.WriteTo(os.Stderr, 2)
+		}
+
+		t.Errorf(
+			"possible goroutine leak: before=%d after=%d",
+			before.Goroutines,
+			after.Goroutines,
 		)
 	}
 }
