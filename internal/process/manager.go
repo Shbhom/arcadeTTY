@@ -57,7 +57,12 @@ func (m *Manager) Start(
 
 func (m *Manager) watch(id string, p *Process) {
 	<-p.Done()
+	<-p.CleanupDone()
 
+	m.deregister(id, p)
+}
+
+func (m *Manager) deregister(id string, p *Process) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -129,6 +134,18 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 	for _, p := range processes {
 		go func(p *Process) {
 			err := p.Close()
+
+			// Deregister synchronously if the process
+			// has been reaped and cleanup has completed.
+			select {
+			case <-p.Done():
+				<-p.CleanupDone()
+				m.deregister(p.Info().ID, p)
+			default:
+				// Process may still be alive after a
+				// cleanup timeout. The watcher retains
+				// responsibility for deregistration.
+			}
 
 			if err != nil {
 				err = fmt.Errorf(

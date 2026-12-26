@@ -28,11 +28,14 @@ type Process struct {
 
 	gracePeriod time.Duration
 
-	done      chan struct{}
+	done        chan struct{}
+	cleanupDone chan struct{}
+
 	stopOnce  sync.Once
 	closeOnce sync.Once
-	stopErr   error
-	closeErr  error
+
+	stopErr  error
+	closeErr error
 }
 
 func Start(ctx context.Context, cfg Config) (*Process, error) {
@@ -60,6 +63,7 @@ func Start(ctx context.Context, cfg Config) (*Process, error) {
 		cmd:         cmd,
 		gracePeriod: cfg.GracePeriod,
 		done:        make(chan struct{}),
+		cleanupDone: make(chan struct{}),
 		info: Info{
 			ID:       cfg.ID,
 			State:    StateStarting,
@@ -179,6 +183,15 @@ func (p *Process) Done() <-chan struct{} {
 	return p.done
 }
 
+// CleanupDone returns a channel closed when the
+// process cleanup attempt has completed.
+//
+// It does not guarantee that cleanup succeeded.
+// Call Close to retrieve the cleanup result.
+func (p *Process) CleanupDone() <-chan struct{} {
+	return p.cleanupDone
+}
+
 // Wait blocks until the process has exited.
 func (p *Process) Wait() Result {
 	<-p.done
@@ -231,6 +244,8 @@ func (p *Process) Resize(rows, cols uint16) error {
 // Close after a normal process exit.
 func (p *Process) Close() error {
 	p.closeOnce.Do(func() {
+
+		defer close(p.cleanupDone)
 		stopErr := p.Stop()
 
 		var terminalErr error

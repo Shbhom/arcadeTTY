@@ -527,3 +527,126 @@ func TestProcessCloseErrorPropagation(t *testing.T) {
 
 	t.Logf("cleanup error correctly propagated: %v", firstErr)
 }
+
+func TestCleanupDoneAfterNormalExit(t *testing.T) {
+	p, err := Start(context.Background(), Config{
+		ID:     t.Name(),
+		Binary: "/bin/sh",
+		Args:   []string{"-c", "exit 0"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		_ = p.Close()
+	})
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		3*time.Second,
+	)
+	defer cancel()
+
+	result, err := p.WaitContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if result.Err != nil || result.ExitCode != 0 {
+		t.Fatalf("unexpected process result: %+v", result)
+	}
+
+	// Process exit must not signal resource cleanup.
+	select {
+	case <-p.CleanupDone():
+		t.Fatal("cleanup signaled before Close")
+	default:
+	}
+
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-p.CleanupDone():
+	default:
+		t.Fatal("cleanup not signaled after Close")
+	}
+}
+
+func TestCleanupDoneAfterTermination(t *testing.T) {
+	p, err := Start(context.Background(), Config{
+		ID:          t.Name(),
+		Binary:      "/bin/sleep",
+		Args:        []string{"60"},
+		GracePeriod: 200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		_ = p.Close()
+	})
+
+	select {
+	case <-p.CleanupDone():
+		t.Fatal("running process reported cleanup")
+	default:
+	}
+
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-p.Done():
+	default:
+		t.Fatal("process was not reaped")
+	}
+
+	select {
+	case <-p.CleanupDone():
+	default:
+		t.Fatal("cleanup was not signaled")
+	}
+}
+
+func TestCleanupDoneAfterCleanupError(t *testing.T) {
+	p, err := Start(context.Background(), Config{
+		ID:          t.Name(),
+		Binary:      "/bin/sleep",
+		Args:        []string{"60"},
+		GracePeriod: 200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		_ = p.Close()
+	})
+
+	// Intentionally inject a PTY cleanup error.
+	if err := p.PTY().Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	err = p.Close()
+	if !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("expected os.ErrClosed, got %v", err)
+	}
+
+	select {
+	case <-p.CleanupDone():
+	default:
+		t.Fatal("cleanup error prevented completion signal")
+	}
+
+	select {
+	case <-p.Done():
+	default:
+		t.Fatal("process was not reaped")
+	}
+}
