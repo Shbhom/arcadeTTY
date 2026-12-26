@@ -8,7 +8,6 @@ import (
 	"io"
 	"log"
 	"os"
-	"path/filepath"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -29,14 +28,6 @@ type gameFinishedMsg struct {
 	err      error
 	gameSlug string
 	score    int
-}
-
-func gameBinaryPath(name string) string {
-	dir := os.Getenv("ARCADE_GAMES_DIR")
-	if dir == "" {
-		dir = "bin"
-	}
-	return filepath.Join(dir, name)
 }
 
 // ----- arcade context: handed to the game at launch -----
@@ -101,7 +92,6 @@ func buildGameContext(
 type managedGameCommand struct {
 	sess ssh.Session
 
-	binary   string
 	gameSlug string
 	gameName string
 
@@ -167,9 +157,9 @@ func (c *managedGameCommand) Run() (runErr error) {
 		return fmt.Errorf("read terminal size: %w", err)
 	}
 
-	binary, err := filepath.Abs(c.binary)
+	binary, err := resolveGameBinary(c.gameSlug)
 	if err != nil {
-		return fmt.Errorf("resolve game binary: %w", err)
+		return fmt.Errorf("validate game executable: %w", err)
 	}
 
 	// Create execution-owned workspace.
@@ -317,26 +307,10 @@ func (m *menuModel) launchGame(
 		}
 	}
 
-	name, ok := gameBinaries[slug]
-	if !ok {
+	if _, err := resolveGameBinary(slug); err != nil {
 		return func() tea.Msg {
 			return gameFinishedMsg{
-				err: errors.New(
-					"no game binary registered for slug: " + slug,
-				),
-				gameSlug: slug,
-			}
-		}
-	}
-
-	binary := gameBinaryPath(name)
-
-	if _, err := os.Stat(binary); err != nil {
-		return func() tea.Msg {
-			return gameFinishedMsg{
-				err: errors.New(
-					"game binary not found: " + binary,
-				),
+				err:      err,
 				gameSlug: slug,
 			}
 		}
@@ -344,7 +318,6 @@ func (m *menuModel) launchGame(
 
 	cmd := &managedGameCommand{
 		sess:     m.session,
-		binary:   binary,
 		gameSlug: slug,
 		gameName: gameName,
 		store:    m.store,
