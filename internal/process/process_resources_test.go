@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -51,10 +52,13 @@ type recordingResourceGroup struct {
 	closeContextErr error
 	killCalls       int
 	killErr         error
+	operations      []string
 }
 
 func (g *recordingResourceGroup) Kill() error {
 	g.killCalls++
+
+	g.operations = append(g.operations, "kill")
 
 	return g.killErr
 }
@@ -78,6 +82,8 @@ func (g *recordingResourceGroup) Close(
 ) error {
 	g.closeCalls++
 	g.closeContextErr = ctx.Err()
+
+	g.operations = append(g.operations, "close")
 
 	return g.closeErr
 }
@@ -862,5 +868,229 @@ func TestProcessResourceCloseAfterCancellation(t *testing.T) {
 	case <-p.CleanupDone():
 	default:
 		t.Fatal("cleanup completion was not published")
+	}
+}
+
+func TestProcessResourceConcurrentLifecycle(t *testing.T) {
+	group := &recordingResourceGroup{}
+
+	controller := &recordingResourceController{
+		group: group,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	p, err := startWithController(
+		ctx,
+		Config{
+			ID:          "resource-concurrent-lifecycle",
+			Binary:      "/bin/sleep",
+			Args:        []string{"60"},
+			GracePeriod: 100 * time.Millisecond,
+		},
+		controller,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		_ = p.Close()
+	})
+
+	var wg sync.WaitGroup
+
+	start := make(chan struct{})
+
+	for i := 0; i < 20; i++ {
+		wg.Add(2)
+
+		go func() {
+			defer wg.Done()
+
+			<-start
+
+			if err := p.Stop(); err != nil {
+				t.Errorf("stop failed: %v", err)
+			}
+		}()
+
+		go func() {
+			defer wg.Done()
+
+			<-start
+
+			if err := p.Close(); err != nil {
+				t.Errorf("close failed: %v", err)
+			}
+		}()
+	}
+
+	wg.Add(1)
+
+	go func() {
+		defer wg.Done()
+
+		<-start
+
+		cancel()
+	}()
+
+	// Release all competing lifecycle operations.
+	close(start)
+
+	finished := make(chan struct{})
+
+	go func() {
+		wg.Wait()
+		close(finished)
+	}()
+
+	select {
+	case <-finished:
+	case <-time.After(10 * time.Second):
+		t.Fatal("concurrent lifecycle operations timed out")
+	}
+
+	if group.killCalls != 1 {
+		t.Fatalf(
+			"expected one resource kill, got %d",
+			group.killCalls,
+		)
+	}
+
+	if group.closeCalls != 1 {
+		t.Fatalf(
+			"expected one resource close, got %d",
+			group.closeCalls,
+		)
+	}
+
+	if group.closeContextErr != nil {
+		t.Fatal("resource cleanup inherited cancelled context")
+	}
+
+	select {
+	case <-p.Done():
+	default:
+		t.Fatal("process was not reaped")
+	}
+
+	select {
+	case <-p.CleanupDone():
+	default:
+		t.Fatal("cleanup completion was not published")
+	}
+
+	if p.Info().State != StateExited {
+		t.Fatalf(
+			"unexpected final process state: %v",
+			p.Info().State,
+		)
+	}
+
+	if !slices.Equal(
+		group.operations,
+		[]string{"kill", "close"},
+	) {
+		t.Fatalf(
+			"unexpected resource operation order: %v",
+			group.operations,
+		)
+	}
+}
+
+func TestProcessResourceConcurrentCloseFailure(t *testing.T) {
+	expectedErr := errors.New("resource cleanup failed")
+
+	group := &recordingResourceGroup{
+		closeErr: expectedErr,
+	}
+
+	controller := &recordingResourceController{
+		group: group,
+	}
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		5*time.Second,
+	)
+	defer cancel()
+
+	p, err := startWithController(
+		ctx,
+		Config{
+			ID:     "resource-concurrent-close-failure",
+			Binary: "/bin/sh",
+			Args:   []string{"-c", "exit 0"},
+		},
+		controller,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		_ = p.Close()
+	})
+
+	if _, err := p.WaitContext(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+
+	start := make(chan struct{})
+
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			<-start
+
+			if err := p.Close(); !errors.Is(err, expectedErr) {
+				t.Errorf(
+					"unexpected cleanup error: %v",
+					err,
+				)
+			}
+		}()
+	}
+
+	close(start)
+
+	wg.Wait()
+
+	if group.killCalls != 1 {
+		t.Fatalf(
+			"expected one resource kill, got %d",
+			group.killCalls,
+		)
+	}
+
+	if group.closeCalls != 1 {
+		t.Fatalf(
+			"expected one resource close, got %d",
+			group.closeCalls,
+		)
+	}
+
+	if !slices.Equal(
+		group.operations,
+		[]string{"kill", "close"},
+	) {
+		t.Fatalf(
+			"unexpected resource operation order: %v",
+			group.operations,
+		)
+	}
+
+	select {
+	case <-p.CleanupDone():
+	default:
+		t.Fatal("cleanup attempt was not published")
 	}
 }
