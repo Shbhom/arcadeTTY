@@ -3,6 +3,7 @@ package terminal
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"testing"
 	"time"
@@ -22,7 +23,7 @@ func startTestProcess(
 	p, err := process.Start(
 		context.Background(),
 		process.Config{
-			ID:          t.Name(),
+			ID:          rand.Text(),
 			Binary:      "/bin/sh",
 			Args:        []string{"-c", script},
 			GracePeriod: 200 * time.Millisecond,
