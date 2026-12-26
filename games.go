@@ -206,18 +206,14 @@ func (c *managedGameCommand) Run() (runErr error) {
 		return err
 	}
 
-	// Prepare game environment.
-	env := os.Environ()
+	// Prepare restricted game environment.
+	term := "xterm-256color"
 
 	if spty, _, ok := c.sess.Pty(); ok {
-		env = append(env, "TERM="+spty.Term)
+		term = spty.Term
 	}
 
-	env = append(
-		env,
-		"ARCADE_SCORE_FILE="+w.ScorePath(),
-		"ARCADE_CONTEXT_FILE="+w.ContextPath(),
-	)
+	env := buildGameEnvironment(term, w)
 
 	id := rand.Text()
 
