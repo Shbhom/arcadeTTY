@@ -119,9 +119,9 @@ func TestProcessResourcePlacement(t *testing.T) {
 
 		// Temporary explicit resource cleanup until
 		// Process.Close integration in Step 5.5.5.
-		if err := closeStartupResourceGroup(group); err != nil {
-			t.Error(err)
-		}
+		// if err := closeStartupResourceGroup(group); err != nil {
+		// 	t.Error(err)
+		// }
 	})
 
 	result, err := p.WaitContext(ctx)
@@ -499,9 +499,9 @@ func TestProcessResourceKillAfterExit(t *testing.T) {
 			t.Error(err)
 		}
 
-		if err := closeStartupResourceGroup(group); err != nil {
-			t.Error(err)
-		}
+		// if err := closeStartupResourceGroup(group); err != nil {
+		// 	t.Error(err)
+		// }
 	})
 
 	result, err := p.WaitContext(ctx)
@@ -568,9 +568,9 @@ func TestProcessResourceConcurrentStop(t *testing.T) {
 			t.Error(err)
 		}
 
-		if err := closeStartupResourceGroup(group); err != nil {
-			t.Error(err)
-		}
+		// if err := closeStartupResourceGroup(group); err != nil {
+		// 	t.Error(err)
+		// }
 	})
 
 	var wg sync.WaitGroup
@@ -636,9 +636,9 @@ func TestProcessResourceKillFailure(t *testing.T) {
 			t.Error(err)
 		}
 
-		if err := closeStartupResourceGroup(group); err != nil {
-			t.Error(err)
-		}
+		// if err := closeStartupResourceGroup(group); err != nil {
+		// 	t.Error(err)
+		// }
 	})
 
 	if _, err := p.WaitContext(ctx); err != nil {
@@ -653,5 +653,214 @@ func TestProcessResourceKillFailure(t *testing.T) {
 
 	if group.killCalls != 1 {
 		t.Fatal("unexpected number of resource kill attempts")
+	}
+}
+
+func TestProcessResourceClose(t *testing.T) {
+	group := &recordingResourceGroup{}
+
+	controller := &recordingResourceController{
+		group: group,
+	}
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		5*time.Second,
+	)
+	defer cancel()
+
+	p, err := startWithController(
+		ctx,
+		Config{
+			ID:     "resource-close",
+			Binary: "/bin/sh",
+			Args:   []string{"-c", "exit 0"},
+		},
+		controller,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		_ = p.Close()
+	})
+
+	result, err := p.WaitContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if result.Err != nil {
+		t.Fatal(result.Err)
+	}
+
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if group.killCalls != 1 {
+		t.Fatalf(
+			"expected one resource kill, got %d",
+			group.killCalls,
+		)
+	}
+
+	if group.closeCalls != 1 {
+		t.Fatalf(
+			"expected one resource close, got %d",
+			group.closeCalls,
+		)
+	}
+
+	if group.closeContextErr != nil {
+		t.Fatal("resource cleanup received an invalid context")
+	}
+
+	select {
+	case <-p.CleanupDone():
+	default:
+		t.Fatal("cleanup completion was not published")
+	}
+
+	// Repeated cleanup must not repeat resource operations.
+	for i := 0; i < 10; i++ {
+		if err := p.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if group.killCalls != 1 || group.closeCalls != 1 {
+		t.Fatal("resource cleanup executed multiple times")
+	}
+}
+
+func TestProcessResourceCloseFailure(t *testing.T) {
+	expectedErr := errors.New("resource cleanup failed")
+
+	group := &recordingResourceGroup{
+		closeErr: expectedErr,
+	}
+
+	controller := &recordingResourceController{
+		group: group,
+	}
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		5*time.Second,
+	)
+	defer cancel()
+
+	p, err := startWithController(
+		ctx,
+		Config{
+			ID:     "resource-close-failure",
+			Binary: "/bin/sh",
+			Args:   []string{"-c", "exit 0"},
+		},
+		controller,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		_ = p.Close()
+	})
+
+	if _, err := p.WaitContext(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := p.Close(); !errors.Is(err, expectedErr) {
+		t.Fatalf("unexpected cleanup error: %v", err)
+	}
+
+	if group.closeCalls != 1 {
+		t.Fatal("resource cleanup was not attempted")
+	}
+
+	select {
+	case <-p.Done():
+	default:
+		t.Fatal("main process was not reaped")
+	}
+
+	select {
+	case <-p.CleanupDone():
+	default:
+		t.Fatal("cleanup attempt was not published")
+	}
+
+	// Current behaviour: repeated Close returns the
+	// original cleanup error without retrying.
+	for i := 0; i < 10; i++ {
+		if err := p.Close(); !errors.Is(err, expectedErr) {
+			t.Fatalf("cleanup error was lost: %v", err)
+		}
+	}
+
+	if group.closeCalls != 1 {
+		t.Fatal("unexpected resource cleanup retry")
+	}
+}
+
+func TestProcessResourceCloseAfterCancellation(t *testing.T) {
+	group := &recordingResourceGroup{}
+
+	controller := &recordingResourceController{
+		group: group,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	p, err := startWithController(
+		ctx,
+		Config{
+			ID:          "resource-close-cancelled",
+			Binary:      "/bin/sleep",
+			Args:        []string{"60"},
+			GracePeriod: 100 * time.Millisecond,
+		},
+		controller,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		_ = p.Close()
+	})
+
+	cancel()
+
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if group.killCalls != 1 {
+		t.Fatal("resource termination was not executed exactly once")
+	}
+
+	if group.closeCalls != 1 {
+		t.Fatal("resource cleanup was not executed exactly once")
+	}
+
+	if group.closeContextErr != nil {
+		t.Fatal("resource cleanup inherited cancelled context")
+	}
+
+	select {
+	case <-p.Done():
+	default:
+		t.Fatal("cancelled process was not reaped")
+	}
+
+	select {
+	case <-p.CleanupDone():
+	default:
+		t.Fatal("cleanup completion was not published")
 	}
 }

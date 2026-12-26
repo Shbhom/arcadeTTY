@@ -322,13 +322,15 @@ func (p *Process) Resize(rows, cols uint16) error {
 	return resizePTY(p.master, rows, cols)
 }
 
-// Close terminates the process and releases its PTY.
+// Close terminates the process and releases its terminal
+// and resource group.
+//
 // The caller should finish draining output before calling
 // Close after a normal process exit.
 func (p *Process) Close() error {
 	p.closeOnce.Do(func() {
-
 		defer close(p.cleanupDone)
+
 		stopErr := p.Stop()
 
 		var terminalErr error
@@ -337,18 +339,31 @@ func (p *Process) Close() error {
 			terminalErr = p.master.Close()
 		}
 
-		ctx, cancel := context.WithTimeout(
+		// Release the resource group using an independent
+		// context, even if the session has been cancelled.
+		resourceCtx, resourceCancel := context.WithTimeout(
 			context.Background(),
 			defaultCleanupTimeout,
 		)
-		defer cancel()
 
-		_, waitErr := p.WaitContext(ctx)
+		resourceErr := p.closeResourceGroup(resourceCtx)
+		resourceCancel()
+
+		// Always attempt to reap the main process, even
+		// when resource cleanup has failed.
+		waitCtx, waitCancel := context.WithTimeout(
+			context.Background(),
+			defaultCleanupTimeout,
+		)
+		defer waitCancel()
+
+		_, waitErr := p.WaitContext(waitCtx)
 
 		if waitErr != nil {
 			p.closeErr = errors.Join(
 				stopErr,
 				terminalErr,
+				resourceErr,
 				fmt.Errorf(
 					"wait for process %d during cleanup: %w",
 					p.Info().PID,
@@ -359,9 +374,19 @@ func (p *Process) Close() error {
 			return
 		}
 
+		if resourceErr != nil {
+			p.closeErr = errors.Join(
+				stopErr,
+				terminalErr,
+				resourceErr,
+			)
+
+			return
+		}
+
 		if stopErr != nil {
 			slog.Warn(
-				"process exited despite termination signal errors",
+				"process cleaned up despite termination errors",
 				"process_id", p.Info().ID,
 				"pid", p.Info().PID,
 				"error", stopErr,
@@ -428,6 +453,22 @@ func (p *Process) killResourceGroup() error {
 	if err := p.resourceGroup.Kill(); err != nil {
 		return fmt.Errorf(
 			"kill process resource group %s: %w",
+			p.Info().ID,
+			err,
+		)
+	}
+
+	return nil
+}
+
+func (p *Process) closeResourceGroup(ctx context.Context) error {
+	if p.resourceGroup == nil {
+		return nil
+	}
+
+	if err := p.resourceGroup.Close(ctx); err != nil {
+		return fmt.Errorf(
+			"close process resource group %s: %w",
 			p.Info().ID,
 			err,
 		)
