@@ -66,7 +66,7 @@ func (m *Manager) Start(
 		)
 	}
 
-	p, err := Start(ctx, cfg)
+	p, err := startWithController(ctx, cfg, m.controller)
 	if err != nil {
 		return nil, err
 	}

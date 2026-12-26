@@ -10,6 +10,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/shubhom/arcadeTTY/internal/resources"
 )
 
 const (
@@ -19,9 +21,6 @@ const (
 
 type Process struct {
 	mu sync.RWMutex
-
-	cmd    *exec.Cmd
-	master *os.File
 
 	info   Info
 	result Result
@@ -36,15 +35,37 @@ type Process struct {
 
 	stopErr  error
 	closeErr error
+
+	cmd           *exec.Cmd
+	master        *os.File
+	resourceGroup resources.Group
 }
 
+// Start starts a process using the development resource
+// controller. It is intended for development and testing.
 func Start(ctx context.Context, cfg Config) (*Process, error) {
+	return startWithController(
+		ctx,
+		cfg,
+		resources.NewDevelopmentController(),
+	)
+}
+
+func startWithController(
+	ctx context.Context,
+	cfg Config,
+	controller resources.Controller,
+) (*Process, error) {
 	if cfg.ID == "" {
 		return nil, fmt.Errorf("process ID is required")
 	}
 
 	if cfg.Binary == "" {
 		return nil, fmt.Errorf("binary path is required")
+	}
+
+	if controller == nil {
+		return nil, fmt.Errorf("resource controller is required")
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -55,15 +76,51 @@ func Start(ctx context.Context, cfg Config) (*Process, error) {
 		cfg.GracePeriod = defaultGracePeriod
 	}
 
+	// Prepare the command without starting it.
 	cmd := exec.Command(cfg.Binary, cfg.Args...)
 	cmd.Dir = cfg.WorkingDir
 	cmd.Env = cfg.Env
 
+	// Allocate resources before executing the game.
+	group, err := controller.Create(
+		ctx,
+		cfg.ID,
+		resources.DefaultGameLimits(),
+	)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"create process resource group: %w",
+			err,
+		)
+	}
+
+	if group == nil {
+		return nil, fmt.Errorf(
+			"resource controller returned a nil group",
+		)
+	}
+
+	// Configure atomic resource placement.
+	if err := group.Attach(cmd); err != nil {
+		return nil, errors.Join(
+			fmt.Errorf("attach process resource group: %w", err),
+			closeStartupResourceGroup(group),
+		)
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, errors.Join(
+			err,
+			closeStartupResourceGroup(group),
+		)
+	}
+
 	p := &Process{
-		cmd:         cmd,
-		gracePeriod: cfg.GracePeriod,
-		done:        make(chan struct{}),
-		cleanupDone: make(chan struct{}),
+		cmd:           cmd,
+		resourceGroup: group,
+		gracePeriod:   cfg.GracePeriod,
+		done:          make(chan struct{}),
+		cleanupDone:   make(chan struct{}),
 		info: Info{
 			ID:       cfg.ID,
 			State:    StateStarting,
@@ -73,7 +130,10 @@ func Start(ctx context.Context, cfg Config) (*Process, error) {
 
 	master, err := startPTY(cmd, cfg.Rows, cfg.Cols)
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(
+			err,
+			closeStartupResourceGroup(group),
+		)
 	}
 
 	p.master = master
@@ -85,6 +145,23 @@ func Start(ctx context.Context, cfg Config) (*Process, error) {
 	go p.watchContext(ctx)
 
 	return p, nil
+}
+
+func closeStartupResourceGroup(group resources.Group) error {
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		defaultCleanupTimeout,
+	)
+	defer cancel()
+
+	if err := group.Close(ctx); err != nil {
+		return fmt.Errorf(
+			"rollback process resource group: %w",
+			err,
+		)
+	}
+
+	return nil
 }
 
 func (p *Process) reap() {
