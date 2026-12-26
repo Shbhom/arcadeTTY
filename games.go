@@ -226,6 +226,7 @@ func (c *managedGameCommand) Run() (runErr error) {
 			Rows:        size.Rows,
 			Cols:        size.Cols,
 			GracePeriod: 3 * time.Second,
+			WorkingDir:  w.Path(),
 		},
 	)
 	if err != nil {

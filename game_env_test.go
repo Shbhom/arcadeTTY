@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -247,6 +248,79 @@ func TestManagedGameEnvironmentIsolation(t *testing.T) {
 		if got, exists := actual[key]; !exists || got != value {
 			t.Errorf("missing or incorrect variable: %s", key)
 		}
+	}
+
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestManagedGameWorkingDirectory(t *testing.T) {
+	w, err := workspace.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		if err := w.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		5*time.Second,
+	)
+	defer cancel()
+
+	manager := process.NewManager()
+
+	p, err := manager.Start(ctx, process.Config{
+		ID:          t.Name(),
+		Binary:      "/bin/sh",
+		Args:        []string{"-c", "pwd -P > cwd.txt"},
+		Env:         buildGameEnvironment("xterm-256color", w),
+		WorkingDir:  w.Path(),
+		Rows:        24,
+		Cols:        80,
+		GracePeriod: 200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		if err := p.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	result, err := p.WaitContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if result.Err != nil {
+		t.Fatal(result.Err)
+	}
+
+	data, err := os.ReadFile(
+		filepath.Join(w.Path(), "cwd.txt"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	expected, err := filepath.EvalSymlinks(w.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := strings.TrimSpace(string(data)); got != expected {
+		t.Fatalf(
+			"unexpected working directory: got %q, want %q",
+			got, expected,
+		)
 	}
 
 	if err := p.Close(); err != nil {

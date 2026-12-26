@@ -4,12 +4,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+
+	"golang.org/x/sys/unix"
 )
+
+const maxScoreFileSize = 64
 
 type Workspace struct {
 	path string
@@ -59,13 +64,57 @@ func (w *Workspace) WriteContext(data any) error {
 }
 
 func (w *Workspace) ReadScore() (int, error) {
-	data, err := os.ReadFile(w.ScorePath())
-	if errors.Is(err, os.ErrNotExist) {
+	fd, err := unix.Open(
+		w.ScorePath(),
+		unix.O_RDONLY|
+			unix.O_NOFOLLOW|
+			unix.O_NONBLOCK|
+			unix.O_CLOEXEC,
+		0,
+	)
+	if errors.Is(err, unix.ENOENT) {
 		return 0, nil
 	}
 
 	if err != nil {
+		return 0, fmt.Errorf("open game score: %w", err)
+	}
+
+	file := os.NewFile(uintptr(fd), w.ScorePath())
+	if file == nil {
+		_ = unix.Close(fd)
+		return 0, errors.New("invalid score file descriptor")
+	}
+	defer file.Close()
+
+	info, err := file.Stat()
+	if err != nil {
+		return 0, fmt.Errorf("inspect game score: %w", err)
+	}
+
+	if !info.Mode().IsRegular() {
+		return 0, errors.New(
+			"game score must be a regular file",
+		)
+	}
+
+	if info.Size() > maxScoreFileSize {
+		return 0, errors.New(
+			"game score file exceeds maximum size",
+		)
+	}
+
+	data, err := io.ReadAll(
+		io.LimitReader(file, maxScoreFileSize+1),
+	)
+	if err != nil {
 		return 0, fmt.Errorf("read game score: %w", err)
+	}
+
+	if len(data) > maxScoreFileSize {
+		return 0, errors.New(
+			"game score file exceeds maximum size",
+		)
 	}
 
 	score, err := strconv.Atoi(
@@ -76,7 +125,9 @@ func (w *Workspace) ReadScore() (int, error) {
 	}
 
 	if score < 0 {
-		return 0, errors.New("game score cannot be negative")
+		return 0, errors.New(
+			"game score cannot be negative",
+		)
 	}
 
 	return score, nil
