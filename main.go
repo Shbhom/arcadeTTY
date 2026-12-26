@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -30,6 +31,7 @@ const (
 var (
 	gameProcessManager = process.NewManager()
 	appLifecycle       = lifecycle.New()
+	sessionLifecycle   = lifecycle.New()
 )
 
 func main() {
@@ -66,7 +68,8 @@ func run() error {
 		wish.WithPublicKeyAuth(publicKeyAuth),
 		ssh.AllocatePty(),
 		wish.WithMiddleware(
-			bubbletea.Middleware(teaHandler(store)),
+			managedTeaMiddleware(teaHandler(store)),
+			sessionAdmissionMiddleware(),
 			activeterm.Middleware(),
 			logging.Middleware(),
 		),
@@ -82,15 +85,26 @@ func run() error {
 	)
 	defer stopSignals()
 
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("create SSH listener: %w", err)
+	}
+	defer listener.Close()
+
 	serveDone := make(chan error, 1)
 
-	log.Printf("[server] starting SSH server on %s", addr)
+	log.Printf(
+		"[server] starting SSH server on %s",
+		listener.Addr(),
+	)
 
 	go func() {
-		serveDone <- server.ListenAndServe()
+		serveDone <- server.Serve(listener)
 	}()
 
 	var serveErr error
+	var listenerErr error
+	var serveFinished bool
 
 	select {
 	case <-signalCtx.Done():
@@ -98,15 +112,42 @@ func run() error {
 		stopSignals()
 
 	case err := <-serveDone:
+		serveFinished = true
+
 		if err != nil &&
 			!errors.Is(err, ssh.ErrServerClosed) {
 			serveErr = fmt.Errorf("SSH listener: %w", err)
 		}
 	}
 
+	// Prevent new admissions before closing the listener.
+	sessionLifecycle.CloseAdmission()
+	appLifecycle.CloseAdmission()
+
+	if err := listener.Close(); err != nil &&
+		!errors.Is(err, net.ErrClosed) {
+		listenerErr = fmt.Errorf("close SSH listener: %w", err)
+	}
+
+	// Ensure the serving goroutine has returned before
+	// initiating SSH server shutdown.
+	if !serveFinished {
+		err := <-serveDone
+
+		if err != nil &&
+			!errors.Is(err, ssh.ErrServerClosed) &&
+			!errors.Is(err, net.ErrClosed) {
+			serveErr = fmt.Errorf("SSH listener: %w", err)
+		}
+	}
+
 	shutdownErr := shutdownServer(server)
 
-	return errors.Join(serveErr, shutdownErr)
+	return errors.Join(
+		serveErr,
+		listenerErr,
+		shutdownErr,
+	)
 }
 
 func env(key, fallback string) string {
@@ -168,7 +209,7 @@ func teaHandler(store *Store) bubbletea.Handler {
 				bubbletea.MakeOptions(sess)
 		}
 
-		user, err := store.UserByFingerprint(context.Background(), fingerprint)
+		user, err := store.UserByFingerprint(sess.Context(), fingerprint)
 		if err != nil {
 			return errorModel{msg: "Database error: " + err.Error()},
 				bubbletea.MakeOptions(sess)

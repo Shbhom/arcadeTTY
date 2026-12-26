@@ -102,13 +102,13 @@ func (m *Manager) Stop(id string) error {
 
 	if !exists {
 		return fmt.Errorf(
-			"%w: %s", ErrProcessNotFound, id,
+			"%w: %s",
+			ErrProcessNotFound,
+			id,
 		)
 	}
 
-	p.Stop()
-
-	return nil
+	return p.Stop()
 }
 
 func (m *Manager) Shutdown(ctx context.Context) error {
@@ -124,30 +124,38 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 
 	m.mu.Unlock()
 
-	var wg sync.WaitGroup
+	results := make(chan error, len(processes))
 
 	for _, p := range processes {
-		wg.Add(1)
-
 		go func(p *Process) {
-			defer wg.Done()
+			err := p.Close()
 
-			p.Close()
+			if err != nil {
+				err = fmt.Errorf(
+					"cleanup process %s: %w",
+					p.Info().ID,
+					err,
+				)
+			}
+
+			results <- err
 		}(p)
 	}
 
-	done := make(chan struct{})
+	var shutdownErr error
 
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
+	for range processes {
+		select {
+		case err := <-results:
+			shutdownErr = errors.Join(shutdownErr, err)
 
-	select {
-	case <-done:
-		return nil
-
-	case <-ctx.Done():
-		return ctx.Err()
+		case <-ctx.Done():
+			return errors.Join(
+				shutdownErr,
+				ctx.Err(),
+			)
+		}
 	}
+
+	return shutdownErr
 }

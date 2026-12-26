@@ -254,9 +254,16 @@ func (c *managedGameCommand) Run() (runErr error) {
 	)
 
 	defer func() {
-		p.Close()
-
-		log.Printf("game cleaned up: id=%s", id)
+		if err := p.Close(); err != nil {
+			runErr = errors.Join(
+				runErr,
+				fmt.Errorf(
+					"cleanup game process %s: %w",
+					p.Info().ID,
+					err,
+				),
+			)
+		}
 	}()
 
 	bridge, err := terminal.NewBridge(sessionPTY, p)

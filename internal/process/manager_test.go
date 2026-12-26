@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -50,7 +52,11 @@ func TestManagerStart(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Cleanup(p.Close)
+	t.Cleanup(func() {
+		if err := p.Close(); err != nil {
+			t.Errorf("process cleanup failed: %v", err)
+		}
+	})
 
 	if m.Count() != 1 {
 		t.Fatalf("expected 1 process, got %d", m.Count())
@@ -83,7 +89,11 @@ func TestManagerDuplicateID(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Cleanup(p.Close)
+	t.Cleanup(func() {
+		if err := p.Close(); err != nil {
+			t.Errorf("process cleanup failed: %v", err)
+		}
+	})
 
 	_, err = m.Start(
 		context.Background(),
@@ -137,7 +147,11 @@ func TestManagerAutomaticCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Cleanup(p.Close)
+	t.Cleanup(func() {
+		if err := p.Close(); err != nil {
+			t.Errorf("process cleanup failed: %v", err)
+		}
+	})
 
 	select {
 	case <-p.Done():
@@ -173,7 +187,11 @@ func TestManagerConcurrentStart(t *testing.T) {
 				return
 			}
 
-			t.Cleanup(p.Close)
+			t.Cleanup(func() {
+				if err := p.Close(); err != nil {
+					t.Errorf("process cleanup failed: %v", err)
+				}
+			})
 		}(i)
 	}
 
@@ -203,7 +221,11 @@ func TestManagerShutdown(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		t.Cleanup(p.Close)
+		t.Cleanup(func() {
+			if err := p.Close(); err != nil {
+				t.Errorf("process cleanup failed: %v", err)
+			}
+		})
 		processes = append(processes, p)
 	}
 
@@ -234,5 +256,121 @@ func TestManagerShutdown(t *testing.T) {
 
 	if !errors.Is(err, ErrManagerClosed) {
 		t.Fatalf("expected ErrManagerClosed, got %v", err)
+	}
+}
+
+func TestManagerShutdownErrorPropagation(t *testing.T) {
+	m := NewManager()
+
+	processes := make([]*Process, 0, 3)
+
+	for _, id := range []string{
+		"game-1",
+		"game-2",
+		"game-3",
+	} {
+		p, err := m.Start(context.Background(), Config{
+			ID:          id,
+			Binary:      "/bin/sh",
+			Args:        []string{"-c", "exec sleep 60"},
+			GracePeriod: 200 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		processes = append(processes, p)
+
+		t.Cleanup(func() {
+			// Errors are intentionally injected below.
+			_ = p.Close()
+		})
+	}
+
+	// Inject failures into two processes.
+	for _, p := range processes[:2] {
+		if err := p.PTY().Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		5*time.Second,
+	)
+	defer cancel()
+
+	err := m.Shutdown(ctx)
+
+	if err == nil {
+		t.Fatal("expected shutdown cleanup errors")
+	}
+
+	if !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("unexpected shutdown error: %v", err)
+	}
+
+	for _, id := range []string{"game-1", "game-2"} {
+		if !strings.Contains(err.Error(), id) {
+			t.Errorf("missing cleanup error for %s", id)
+		}
+	}
+
+	// Every game must terminate, including the
+	// one that did not encounter a cleanup error.
+	for _, p := range processes {
+		select {
+		case <-p.Done():
+		default:
+			t.Errorf(
+				"process %s has not exited",
+				p.Info().ID,
+			)
+		}
+	}
+
+	t.Logf("combined shutdown errors: %v", err)
+}
+
+func TestManagerShutdownDeadline(t *testing.T) {
+	m := NewManager()
+
+	p, err := m.Start(context.Background(), Config{
+		ID:          t.Name(),
+		Binary:      "/bin/sh",
+		Args:        []string{"-c", "exec sleep 60"},
+		GracePeriod: 200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		if err := p.Close(); err != nil {
+			t.Errorf("process cleanup failed: %v", err)
+		}
+	})
+
+	ctx, cancel := context.WithCancel(
+		context.Background(),
+	)
+	cancel()
+
+	err = m.Shutdown(ctx)
+
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("unexpected shutdown result: %v", err)
+	}
+
+	// A cancelled shutdown must still prevent
+	// new processes from being registered.
+	_, err = m.Start(context.Background(), Config{
+		ID:     "new-game",
+		Binary: "/bin/sh",
+		Args:   []string{"-c", "exit 0"},
+	})
+
+	if !errors.Is(err, ErrManagerClosed) {
+		t.Fatalf("unexpected start result: %v", err)
 	}
 }

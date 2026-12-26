@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"testing"
 	"time"
 
 	"github.com/charmbracelet/x/term"
@@ -152,8 +153,7 @@ func (b *Bridge) forward(
 
 	scratch := make([]byte, bridgeBufferSize)
 
-	var exited bool
-	var gameEOF bool
+	var exited, gameEOF, gameHungUp bool
 	var drainDeadline time.Time
 
 	for {
@@ -166,17 +166,26 @@ func (b *Bridge) forward(
 			case <-b.process.Done():
 				exited = true
 				input = input[:0]
-				drainDeadline = time.Now().Add(drainTimeout)
 			default:
 			}
 		}
 
-		if exited {
-			if gameEOF && len(output) == 0 {
+		if exited || gameEOF || gameHungUp {
+			if drainDeadline.IsZero() {
+				drainDeadline = time.Now().Add(drainTimeout)
+			}
+
+			if exited && gameEOF && len(output) == 0 {
 				return nil
 			}
 
 			if time.Now().After(drainDeadline) {
+				if !exited && gameEOF {
+					return errors.New(
+						"game terminal closed before process exited",
+					)
+				}
+
 				return errors.New("game output drain timed out")
 			}
 		}
@@ -186,28 +195,32 @@ func (b *Bridge) forward(
 			{Fd: int32(gameFD)},
 		}
 
-		// Read player input only while the game is running.
-		if !exited && !gameEOF && len(input) < bridgeBufferSize {
+		// Read session input only when the game can
+		// still receive it and buffer capacity exists.
+		if !exited && !gameEOF && !gameHungUp &&
+			len(input) < bridgeBufferSize {
 			fds[0].Events |= unix.POLLIN
 		}
 
-		// Forward buffered game output.
 		if len(output) > 0 {
 			fds[0].Events |= unix.POLLOUT
 		}
 
-		// Read game output, including final output after exit.
 		if !gameEOF && len(output) < bridgeBufferSize {
 			fds[1].Events |= unix.POLLIN
 		}
 
-		// Forward buffered player input.
-		if !exited && !gameEOF && len(input) > 0 {
+		if !exited && !gameEOF && !gameHungUp &&
+			len(input) > 0 {
 			fds[1].Events |= unix.POLLOUT
 		}
 
-		if gameEOF {
-			fds[1].Fd = -1
+		// Temporarily exclude descriptors for which
+		// we have no useful I/O operations to perform.
+		for i := range fds {
+			if fds[i].Events == 0 {
+				fds[i].Fd = -1
+			}
 		}
 
 		_, err := unix.Poll(fds, pollTimeout)
@@ -222,6 +235,15 @@ func (b *Bridge) forward(
 		sessionEvents := fds[0].Revents
 		gameEvents := fds[1].Revents
 
+		if gameEvents&unix.POLLNVAL != 0 {
+			return errors.New("invalid game terminal descriptor")
+		}
+
+		if gameEvents&(unix.POLLHUP|unix.POLLERR) != 0 {
+			gameHungUp = true
+			input = input[:0]
+		}
+
 		if sessionEvents&(unix.POLLHUP|
 			unix.POLLERR|
 			unix.POLLNVAL) != 0 {
@@ -229,7 +251,9 @@ func (b *Bridge) forward(
 		}
 
 		// Player -> input buffer.
-		if sessionEvents&unix.POLLIN != 0 && !exited {
+		if sessionEvents&unix.POLLIN != 0 &&
+			!exited && !gameEOF && !gameHungUp &&
+			len(input) < bridgeBufferSize {
 			available := bridgeBufferSize - len(input)
 
 			n, err := unix.Read(
@@ -252,7 +276,9 @@ func (b *Bridge) forward(
 
 		// Input buffer -> game.
 		if gameEvents&unix.POLLOUT != 0 &&
-			len(input) > 0 && !exited {
+			len(input) > 0 &&
+			!exited && !gameEOF && !gameHungUp {
+
 			n, err := unix.Write(gameFD, input)
 
 			if n > 0 {
@@ -260,6 +286,7 @@ func (b *Bridge) forward(
 			}
 
 			if errors.Is(err, unix.EIO) {
+				gameHungUp = true
 				input = input[:0]
 			} else if err != nil && !retryable(err) {
 				return fmt.Errorf("write game: %w", err)
@@ -289,14 +316,30 @@ func (b *Bridge) forward(
 				case n == 0 && err == nil:
 					gameEOF = true
 
+				case n <= 0 &&
+					gameEvents&unix.POLLHUP != 0 &&
+					(errors.Is(err, unix.EAGAIN) ||
+						errors.Is(err, unix.EWOULDBLOCK)):
+					gameEOF = true
+
+				case n <= 0 &&
+					gameEvents&unix.POLLERR != 0 &&
+					(errors.Is(err, unix.EAGAIN) ||
+						errors.Is(err, unix.EWOULDBLOCK)):
+					return errors.New(
+						"game terminal reported an I/O error without readable data",
+					)
+
 				case err != nil && !retryable(err):
 					return fmt.Errorf("read game: %w", err)
 				}
 			}
 		}
 
-		if gameEvents&unix.POLLNVAL != 0 {
-			return errors.New("invalid game terminal descriptor")
+		// Discard pending input when the game
+		// can no longer receive it.
+		if gameEOF {
+			input = input[:0]
 		}
 
 		// Output buffer -> player.
@@ -344,4 +387,86 @@ func (b *Bridge) SyncSize() (syncErr error) {
 	}
 
 	return b.process.Resize(size.Row, size.Col)
+}
+
+func readBridgeBytes(
+	t *testing.T,
+	master *os.File,
+	expected int,
+	timeout time.Duration,
+) []byte {
+	t.Helper()
+
+	descriptor, err := DuplicateDescriptor(master)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer descriptor.Close()
+
+	fd := descriptor.FD()
+
+	restore, err := enableNonBlocking(fd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restore()
+
+	deadline := time.Now().Add(timeout)
+
+	received := make([]byte, 0, expected)
+	buffer := make([]byte, 8192)
+
+	for len(received) < expected {
+		if time.Now().After(deadline) {
+			t.Fatalf(
+				"output read timed out: received=%d expected=%d",
+				len(received),
+				expected,
+			)
+		}
+
+		fds := []unix.PollFd{
+			{
+				Fd:     int32(fd),
+				Events: unix.POLLIN,
+			},
+		}
+
+		_, err := unix.Poll(fds, pollTimeout)
+		if err != nil {
+			if retryable(err) {
+				continue
+			}
+			t.Fatal(err)
+		}
+
+		if fds[0].Revents&unix.POLLIN == 0 {
+			if fds[0].Revents&(unix.POLLHUP|
+				unix.POLLERR|
+				unix.POLLNVAL) != 0 {
+				t.Fatal("terminal closed before output completed")
+			}
+
+			continue
+		}
+
+		remaining := expected - len(received)
+		readSize := min(remaining, len(buffer))
+
+		n, err := unix.Read(fd, buffer[:readSize])
+
+		if n > 0 {
+			received = append(received, buffer[:n]...)
+		}
+
+		if err != nil && !retryable(err) {
+			t.Fatal(err)
+		}
+
+		if n == 0 && err == nil {
+			t.Fatal("unexpected terminal EOF")
+		}
+	}
+
+	return received
 }

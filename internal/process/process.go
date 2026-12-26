@@ -2,7 +2,9 @@ package process
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"sync"
@@ -10,7 +12,10 @@ import (
 	"time"
 )
 
-const defaultGracePeriod = 3 * time.Second
+const (
+	defaultGracePeriod    = 3 * time.Second
+	defaultCleanupTimeout = 3 * time.Second
+)
 
 type Process struct {
 	mu sync.RWMutex
@@ -26,6 +31,8 @@ type Process struct {
 	done      chan struct{}
 	stopOnce  sync.Once
 	closeOnce sync.Once
+	stopErr   error
+	closeErr  error
 }
 
 func Start(ctx context.Context, cfg Config) (*Process, error) {
@@ -102,14 +109,21 @@ func (p *Process) reap() {
 func (p *Process) watchContext(ctx context.Context) {
 	select {
 	case <-ctx.Done():
-		p.Stop()
+		if err := p.Stop(); err != nil {
+			slog.Warn(
+				"context-triggered process termination reported an error",
+				"process_id", p.Info().ID,
+				"pid", p.Info().PID,
+				"error", err,
+			)
+		}
 
 	case <-p.done:
 		return
 	}
 }
 
-func (p *Process) Stop() {
+func (p *Process) Stop() error {
 	p.stopOnce.Do(func() {
 		p.mu.Lock()
 
@@ -119,12 +133,9 @@ func (p *Process) Stop() {
 		}
 
 		p.info.State = StateStopping
-		pid := p.info.PID
-
 		p.mu.Unlock()
 
-		// Negative PID targets the Unix process group.
-		_ = syscall.Kill(-pid, syscall.SIGTERM)
+		termErr := p.signalGroup(syscall.SIGTERM)
 
 		timer := time.NewTimer(p.gracePeriod)
 		defer timer.Stop()
@@ -134,14 +145,33 @@ func (p *Process) Stop() {
 			return
 
 		case <-timer.C:
-			select {
-			case <-p.done:
+		}
+
+		select {
+		case <-p.done:
+			return
+		default:
+		}
+
+		killErr := p.signalGroup(syscall.SIGKILL)
+
+		if killErr != nil {
+			directErr := p.killDirect()
+
+			if directErr != nil {
+				p.stopErr = errors.Join(
+					termErr,
+					killErr,
+					directErr,
+				)
 				return
-			default:
-				_ = syscall.Kill(-pid, syscall.SIGKILL)
 			}
 		}
+
+		p.stopErr = errors.Join(termErr, killErr)
 	})
+
+	return p.stopErr
 }
 
 // Done returns a channel closed when the process is reaped.
@@ -157,6 +187,18 @@ func (p *Process) Wait() Result {
 	defer p.mu.RUnlock()
 
 	return p.result
+}
+
+func (p *Process) WaitContext(
+	ctx context.Context,
+) (Result, error) {
+	select {
+	case <-p.done:
+		return p.Wait(), nil
+
+	case <-ctx.Done():
+		return Result{}, ctx.Err()
+	}
 }
 
 // Info returns a snapshot of the current process state.
@@ -187,13 +229,95 @@ func (p *Process) Resize(rows, cols uint16) error {
 // Close terminates the process and releases its PTY.
 // The caller should finish draining output before calling
 // Close after a normal process exit.
-func (p *Process) Close() {
+func (p *Process) Close() error {
 	p.closeOnce.Do(func() {
-		p.Stop()
-		p.Wait()
+		stopErr := p.Stop()
+
+		var terminalErr error
 
 		if p.master != nil {
-			_ = p.master.Close()
+			terminalErr = p.master.Close()
 		}
+
+		ctx, cancel := context.WithTimeout(
+			context.Background(),
+			defaultCleanupTimeout,
+		)
+		defer cancel()
+
+		_, waitErr := p.WaitContext(ctx)
+
+		if waitErr != nil {
+			p.closeErr = errors.Join(
+				stopErr,
+				terminalErr,
+				fmt.Errorf(
+					"wait for process %d during cleanup: %w",
+					p.Info().PID,
+					waitErr,
+				),
+			)
+
+			return
+		}
+
+		if stopErr != nil {
+			slog.Warn(
+				"process exited despite termination signal errors",
+				"process_id", p.Info().ID,
+				"pid", p.Info().PID,
+				"error", stopErr,
+			)
+		}
+
+		p.closeErr = terminalErr
 	})
+
+	return p.closeErr
+}
+
+func (p *Process) signalGroup(signal syscall.Signal) error {
+	p.mu.RLock()
+	pid := p.info.PID
+	state := p.info.State
+	p.mu.RUnlock()
+
+	if state == StateExited {
+		return nil
+	}
+
+	if pid <= 0 {
+		return fmt.Errorf("invalid process PID: %d", pid)
+	}
+
+	err := syscall.Kill(-pid, signal)
+
+	if err == nil {
+		return nil
+	}
+
+	if errors.Is(err, syscall.ESRCH) {
+		return nil
+	}
+
+	return fmt.Errorf(
+		"signal process group %d with %s: %w",
+		pid,
+		signal,
+		err,
+	)
+}
+
+func (p *Process) killDirect() error {
+	err := p.cmd.Process.Kill()
+
+	if err == nil || errors.Is(err, os.ErrProcessDone) {
+		return nil
+	}
+
+	return fmt.Errorf(
+		"kill process %d: %w",
+		p.Info().PID,
+		err,
+	)
 }

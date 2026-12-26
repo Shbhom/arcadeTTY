@@ -33,7 +33,11 @@ func startTestProcess(
 		t.Fatal(err)
 	}
 
-	t.Cleanup(p.Close)
+	t.Cleanup(func() {
+		if err := p.Close(); err != nil {
+			t.Errorf("process cleanup failed: %v", err)
+		}
+	})
 
 	return p
 }

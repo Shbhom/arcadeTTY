@@ -64,12 +64,9 @@ func (l *Lifecycle) Acquire() (func(), error) {
 
 func (l *Lifecycle) BeginShutdown() {
 	l.shutdownOnce.Do(func() {
-		l.mu.Lock()
+		l.CloseAdmission()
 
-		l.shuttingDown = true
 		l.cancel()
-
-		l.mu.Unlock()
 
 		go func() {
 			l.active.Wait()
@@ -85,4 +82,11 @@ func (l *Lifecycle) Wait(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+func (l *Lifecycle) CloseAdmission() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	l.shuttingDown = true
 }

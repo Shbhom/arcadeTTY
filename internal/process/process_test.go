@@ -3,7 +3,10 @@ package process
 import (
 	"bufio"
 	"context"
+	"errors"
+	"os"
 	"os/exec"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -24,7 +27,11 @@ func TestProcessNormalExit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Cleanup(p.Close)
+	t.Cleanup(func() {
+		if err := p.Close(); err != nil {
+			t.Errorf("process cleanup failed: %v", err)
+		}
+	})
 
 	select {
 	case <-p.Done():
@@ -59,7 +66,11 @@ func TestProcessNonZeroExit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Cleanup(p.Close)
+	t.Cleanup(func() {
+		if err := p.Close(); err != nil {
+			t.Errorf("process cleanup failed: %v", err)
+		}
+	})
 
 	result := p.Wait()
 
@@ -99,7 +110,11 @@ func TestProcessContextCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Cleanup(p.Close)
+	t.Cleanup(func() {
+		if err := p.Close(); err != nil {
+			t.Errorf("process cleanup failed: %v", err)
+		}
+	})
 
 	cancel()
 
@@ -127,7 +142,11 @@ func TestProcessResize(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Cleanup(p.Close)
+	t.Cleanup(func() {
+		if err := p.Close(); err != nil {
+			t.Errorf("process cleanup failed: %v", err)
+		}
+	})
 
 	if err := p.Resize(40, 120); err != nil {
 		t.Fatal(err)
@@ -159,7 +178,11 @@ func TestProcessForcedTermination(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Cleanup(p.Close)
+	t.Cleanup(func() {
+		if err := p.Close(); err != nil {
+			t.Errorf("process cleanup failed: %v", err)
+		}
+	})
 
 	ready := make(chan error, 1)
 
@@ -205,4 +228,302 @@ func TestProcessForcedTermination(t *testing.T) {
 	if !ok || status.Signal() != syscall.SIGKILL {
 		t.Fatal("expected process to be killed by SIGKILL")
 	}
+}
+
+func TestProcessWaitContext(t *testing.T) {
+	p, err := Start(context.Background(), Config{
+		ID:     t.Name(),
+		Binary: "/bin/sh",
+		Args:   []string{"-c", "exit 0"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		2*time.Second,
+	)
+	defer cancel()
+
+	result, err := p.WaitContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if result.ExitCode != 0 {
+		t.Fatalf(
+			"unexpected exit code: %d",
+			result.ExitCode,
+		)
+	}
+
+	if result.Err != nil {
+		t.Fatal(result.Err)
+	}
+}
+
+func TestProcessWaitContextTimeout(t *testing.T) {
+	p, err := Start(context.Background(), Config{
+		ID:          t.Name(),
+		Binary:      "/bin/sh",
+		Args:        []string{"-c", "exec sleep 60"},
+		GracePeriod: 200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		100*time.Millisecond,
+	)
+	defer cancel()
+
+	_, err = p.WaitContext(ctx)
+
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// Expiring the waiting deadline must not
+	// terminate the process itself.
+	select {
+	case <-p.Done():
+		t.Fatal("process exited unexpectedly")
+	default:
+	}
+
+	p.Close()
+}
+
+func TestProcessWaitContextCancellation(t *testing.T) {
+	p, err := Start(context.Background(), Config{
+		ID:          t.Name(),
+		Binary:      "/bin/sh",
+		Args:        []string{"-c", "exec sleep 60"},
+		GracePeriod: 200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	ctx, cancel := context.WithCancel(
+		context.Background(),
+	)
+
+	cancel()
+
+	_, err = p.WaitContext(ctx)
+
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	select {
+	case <-p.Done():
+		t.Fatal("process exited unexpectedly")
+	default:
+	}
+}
+
+func TestProcessConcurrentClose(t *testing.T) {
+	p, err := Start(context.Background(), Config{
+		ID:          t.Name(),
+		Binary:      "/bin/sh",
+		Args:        []string{"-c", "exec sleep 60"},
+		GracePeriod: 200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const callers = 50
+
+	var wg sync.WaitGroup
+
+	start := make(chan struct{})
+	results := make(chan error, callers)
+
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			<-start
+
+			results <- p.Close()
+		}()
+	}
+
+	close(start)
+
+	wg.Wait()
+	close(results)
+
+	for err := range results {
+		if err != nil {
+			t.Errorf("concurrent cleanup failed: %v", err)
+		}
+	}
+
+	select {
+	case <-p.Done():
+	default:
+		t.Fatal("process has not exited")
+	}
+
+	if p.Info().State != StateExited {
+		t.Fatalf(
+			"unexpected process state: %s",
+			p.Info().State,
+		)
+	}
+
+	t.Logf(
+		"all %d concurrent cleanup calls succeeded",
+		callers,
+	)
+}
+
+func TestProcessConcurrentStopAndClose(t *testing.T) {
+	p, err := Start(context.Background(), Config{
+		ID:          t.Name(),
+		Binary:      "/bin/sh",
+		Args:        []string{"-c", "exec sleep 60"},
+		GracePeriod: 200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const callers = 50
+
+	var wg sync.WaitGroup
+
+	start := make(chan struct{})
+	results := make(chan error, callers)
+
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+
+		go func(index int) {
+			defer wg.Done()
+
+			<-start
+
+			if index%2 == 0 {
+				results <- p.Stop()
+			} else {
+				results <- p.Close()
+			}
+		}(i)
+	}
+
+	close(start)
+
+	wg.Wait()
+	close(results)
+
+	for err := range results {
+		if err != nil {
+			t.Errorf("concurrent termination failed: %v", err)
+		}
+	}
+
+	select {
+	case <-p.Done():
+	default:
+		t.Fatal("process has not exited")
+	}
+
+	if p.Info().State != StateExited {
+		t.Fatalf(
+			"unexpected process state: %s",
+			p.Info().State,
+		)
+	}
+
+	t.Log("concurrent Stop and Close calls succeeded")
+}
+
+func TestProcessRepeatedClose(t *testing.T) {
+	p, err := Start(context.Background(), Config{
+		ID:          t.Name(),
+		Binary:      "/bin/sh",
+		Args:        []string{"-c", "exec sleep 60"},
+		GracePeriod: 200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for i := 0; i < 100; i++ {
+		if err := p.Close(); err != nil {
+			t.Fatalf(
+				"cleanup attempt %d failed: %v",
+				i+1,
+				err,
+			)
+		}
+	}
+
+	select {
+	case <-p.Done():
+	default:
+		t.Fatal("process has not exited")
+	}
+
+	t.Log("100 repeated cleanup calls succeeded")
+}
+
+func TestProcessCloseErrorPropagation(t *testing.T) {
+	p, err := Start(context.Background(), Config{
+		ID:          t.Name(),
+		Binary:      "/bin/sh",
+		Args:        []string{"-c", "exec sleep 60"},
+		GracePeriod: 200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Deliberately close the terminal before
+	// the process manager attempts cleanup.
+	if err := p.PTY().Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	firstErr := p.Close()
+
+	if firstErr == nil {
+		t.Fatal("expected a terminal cleanup error")
+	}
+
+	if !errors.Is(firstErr, os.ErrClosed) {
+		t.Fatalf("unexpected cleanup error: %v", firstErr)
+	}
+
+	// Cleanup must still terminate the process.
+	select {
+	case <-p.Done():
+	default:
+		t.Fatal("process has not exited")
+	}
+
+	// Repeated calls must return the original result.
+	for i := 0; i < 10; i++ {
+		if err := p.Close(); err != firstErr {
+			t.Fatalf(
+				"cleanup result changed: %v",
+				err,
+			)
+		}
+	}
+
+	t.Logf("cleanup error correctly propagated: %v", firstErr)
 }
