@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -48,6 +49,14 @@ type recordingResourceGroup struct {
 	closeErr        error
 	onAttach        func()
 	closeContextErr error
+	killCalls       int
+	killErr         error
+}
+
+func (g *recordingResourceGroup) Kill() error {
+	g.killCalls++
+
+	return g.killErr
 }
 
 func (g *recordingResourceGroup) Attach(
@@ -62,10 +71,6 @@ func (g *recordingResourceGroup) Attach(
 	}
 
 	return g.attachErr
-}
-
-func (g *recordingResourceGroup) Kill() error {
-	return nil
 }
 
 func (g *recordingResourceGroup) Close(
@@ -173,7 +178,8 @@ func TestProcessResourceCreationFailure(t *testing.T) {
 		context.Background(),
 		Config{
 			ID:     "resource-test",
-			Binary: "/bin/true",
+			Binary: "/bin/sh",
+			Args:   []string{"-c", "exit 0"},
 		},
 	)
 
@@ -210,7 +216,8 @@ func TestProcessResourceAttachmentFailure(t *testing.T) {
 		context.Background(),
 		Config{
 			ID:     "resource-test",
-			Binary: "/bin/true",
+			Binary: "/bin/sh",
+			Args:   []string{"-c", "exit 0"},
 		},
 	)
 
@@ -336,7 +343,8 @@ func TestProcessResourceCancelledBeforeStartup(t *testing.T) {
 
 	p, err := manager.Start(ctx, Config{
 		ID:     "cancelled-game",
-		Binary: "/bin/true",
+		Binary: "/bin/sh",
+		Args:   []string{"-c", "exit 0"},
 	})
 
 	if !errors.Is(err, context.Canceled) {
@@ -379,7 +387,8 @@ func TestProcessResourceCancelledDuringAttachment(t *testing.T) {
 
 	p, err := manager.Start(ctx, Config{
 		ID:     "cancelled-attachment",
-		Binary: "/bin/true",
+		Binary: "/bin/sh",
+		Args:   []string{"-c", "exit 0"},
 	})
 
 	if !errors.Is(err, context.Canceled) {
@@ -433,7 +442,8 @@ func TestProcessResourceRollbackFailure(t *testing.T) {
 		context.Background(),
 		Config{
 			ID:     "rollback-failure",
-			Binary: "/bin/true",
+			Binary: "/bin/sh",
+			Args:   []string{"-c", "exit 0"},
 		},
 	)
 
@@ -455,5 +465,193 @@ func TestProcessResourceRollbackFailure(t *testing.T) {
 
 	if group.attachedCommand.Process != nil {
 		t.Fatal("command started despite attachment failure")
+	}
+}
+
+func TestProcessResourceKillAfterExit(t *testing.T) {
+	group := &recordingResourceGroup{}
+
+	controller := &recordingResourceController{
+		group: group,
+	}
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		5*time.Second,
+	)
+	defer cancel()
+
+	p, err := startWithController(
+		ctx,
+		Config{
+			ID:     "resource-kill-after-exit",
+			Binary: "/bin/sh",
+			Args:   []string{"-c", "exit 0"},
+		},
+		controller,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		if err := p.Close(); err != nil {
+			t.Error(err)
+		}
+
+		if err := closeStartupResourceGroup(group); err != nil {
+			t.Error(err)
+		}
+	})
+
+	result, err := p.WaitContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if result.Err != nil {
+		t.Fatal(result.Err)
+	}
+
+	if err := p.Stop(); err != nil {
+		t.Fatal(err)
+	}
+
+	if group.killCalls != 1 {
+		t.Fatalf(
+			"expected one resource kill, got %d",
+			group.killCalls,
+		)
+	}
+
+	// Repeated termination must not kill the group again.
+	for i := 0; i < 10; i++ {
+		if err := p.Stop(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if group.killCalls != 1 {
+		t.Fatal("resource group killed multiple times")
+	}
+}
+
+func TestProcessResourceConcurrentStop(t *testing.T) {
+	group := &recordingResourceGroup{}
+
+	controller := &recordingResourceController{
+		group: group,
+	}
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		5*time.Second,
+	)
+	defer cancel()
+
+	p, err := startWithController(
+		ctx,
+		Config{
+			ID:          "resource-concurrent-stop",
+			Binary:      "/bin/sleep",
+			Args:        []string{"60"},
+			GracePeriod: 100 * time.Millisecond,
+		},
+		controller,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		if err := p.Close(); err != nil {
+			t.Error(err)
+		}
+
+		if err := closeStartupResourceGroup(group); err != nil {
+			t.Error(err)
+		}
+	})
+
+	var wg sync.WaitGroup
+
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			if err := p.Stop(); err != nil {
+				t.Errorf("stop failed: %v", err)
+			}
+		}()
+	}
+
+	wg.Wait()
+
+	if _, err := p.WaitContext(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if group.killCalls != 1 {
+		t.Fatalf(
+			"expected one resource kill, got %d",
+			group.killCalls,
+		)
+	}
+}
+
+func TestProcessResourceKillFailure(t *testing.T) {
+	expectedErr := errors.New("resource kill failed")
+
+	group := &recordingResourceGroup{
+		killErr: expectedErr,
+	}
+
+	controller := &recordingResourceController{
+		group: group,
+	}
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		5*time.Second,
+	)
+	defer cancel()
+
+	p, err := startWithController(
+		ctx,
+		Config{
+			ID:     "resource-kill-failure",
+			Binary: "/bin/sh",
+			Args:   []string{"-c", "exit 0"},
+		},
+		controller,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		if err := p.Close(); err != nil {
+			t.Error(err)
+		}
+
+		if err := closeStartupResourceGroup(group); err != nil {
+			t.Error(err)
+		}
+	})
+
+	if _, err := p.WaitContext(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	for i := 0; i < 10; i++ {
+		if err := p.Stop(); !errors.Is(err, expectedErr) {
+			t.Fatalf("unexpected termination error: %v", err)
+		}
+	}
+
+	if group.killCalls != 1 {
+		t.Fatal("unexpected number of resource kill attempts")
 	}
 }

@@ -206,6 +206,12 @@ func (p *Process) watchContext(ctx context.Context) {
 
 func (p *Process) Stop() error {
 	p.stopOnce.Do(func() {
+		defer func() {
+			p.stopErr = errors.Join(
+				p.stopErr,
+				p.killResourceGroup(),
+			)
+		}()
 		p.mu.Lock()
 
 		if p.info.State == StateExited {
@@ -412,4 +418,20 @@ func (p *Process) killDirect() error {
 		p.Info().PID,
 		err,
 	)
+}
+
+func (p *Process) killResourceGroup() error {
+	if p.resourceGroup == nil {
+		return nil
+	}
+
+	if err := p.resourceGroup.Kill(); err != nil {
+		return fmt.Errorf(
+			"kill process resource group %s: %w",
+			p.Info().ID,
+			err,
+		)
+	}
+
+	return nil
 }
