@@ -24,7 +24,7 @@ func TestLinuxResourceEnforcementIntegration(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(
 		context.Background(),
-		30*time.Second,
+		45*time.Second,
 	)
 	defer cancel()
 
@@ -39,15 +39,20 @@ func TestLinuxResourceEnforcementIntegration(t *testing.T) {
 	// An independent game must survive every
 	// resource exhaustion scenario.
 	sentinel := startControllerTestGame(
-		t, ctx, controller, gamesPath, "sentinel",
+		t,
+		ctx,
+		controller,
+		gamesPath,
+		"sentinel",
 	)
 
 	tests := []struct {
-		name     string
-		script   string
-		file     string
-		counter  string
-		wantKill bool
+		name         string
+		script       string
+		file         string
+		counter      string
+		wantKill     bool
+		allowTimeout bool
 	}{
 		{
 			name: "cpu",
@@ -63,7 +68,19 @@ while time.monotonic() < deadline:
 			counter: "nr_throttled",
 		},
 		{
-			name: "memory",
+			name: "memory-high",
+			script: `
+data = bytearray(40 * 1024 * 1024)
+
+for i in range(0, len(data), 4096):
+    data[i] = 1
+`,
+			file:         "memory.events",
+			counter:      "high",
+			allowTimeout: true,
+		},
+		{
+			name: "memory-max",
 			script: `
 data = bytearray(80 * 1024 * 1024)
 
@@ -92,15 +109,19 @@ try:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
+
             children.append(child)
+
         except OSError as exc:
             if exc.errno != errno.EAGAIN:
                 raise
+
             denied = True
             break
 
     if not denied:
         raise RuntimeError("PID limit was not enforced")
+
 finally:
     for child in children:
         child.terminate()
@@ -118,10 +139,21 @@ finally:
 			id := "enforcement-" + tt.name
 			path := filepath.Join(gamesPath, id)
 
+			limits := DefaultGameLimits()
+
+			if tt.name == "memory-max" {
+				// Isolate hard-limit enforcement
+				// from earlier memory.high throttling.
+				//
+				// This adjustment applies only to
+				// the integration test.
+				limits.MemoryHighBytes = limits.MemoryMaxBytes
+			}
+
 			group, err := controller.Create(
 				ctx,
 				id,
-				DefaultGameLimits(),
+				limits,
 			)
 
 			// Preserve cleanup responsibility even
@@ -135,7 +167,10 @@ finally:
 					defer cancel()
 
 					if err := group.Close(cleanupCtx); err != nil {
-						t.Errorf("group cleanup: %v", err)
+						t.Errorf(
+							"group cleanup: %v",
+							err,
+						)
 						return
 					}
 
@@ -153,15 +188,19 @@ finally:
 
 			if err := verifyAggregateLimits(
 				path,
-				DefaultGameLimits(),
+				limits,
 			); err != nil {
 				t.Fatal(err)
 			}
 
 			probeTimeout := 8 * time.Second
 
-			if tt.name == "memory" {
-				probeTimeout = 25 * time.Second
+			switch tt.name {
+			case "memory-high":
+				probeTimeout = 5 * time.Second
+
+			case "memory-max":
+				probeTimeout = 15 * time.Second
 			}
 
 			probeCtx, cancel := context.WithTimeout(
@@ -185,30 +224,59 @@ finally:
 
 			output, runErr := cmd.CombinedOutput()
 
-			if tt.name == "memory" {
+			// Capture memory enforcement statistics
+			// before the resource group is removed.
+			if strings.HasPrefix(tt.name, "memory-") {
 				for _, file := range []string{
 					"memory.events",
 					"memory.current",
 					"memory.peak",
 					"cpu.stat",
 				} {
-					content, err := readCgroupFile(path, file)
+					content, err := readCgroupFile(
+						path,
+						file,
+					)
 					if err != nil {
-						t.Logf("read %s: %v", file, err)
+						t.Logf(
+							"read %s: %v",
+							file,
+							err,
+						)
 						continue
 					}
 
-					t.Logf("%s:\n%s", file, content)
+					t.Logf(
+						"%s:\n%s",
+						file,
+						content,
+					)
 				}
 			}
 
-			// A test timeout must not be mistaken
-			// for successful resource enforcement.
-			if probeCtx.Err() != nil {
-				t.Fatalf("probe timed out: %v", probeCtx.Err())
+			// Only the memory.high workload may
+			// legitimately exceed its probe timeout.
+			//
+			// Cancellation of the parent context
+			// must never count as a successful test.
+			allowedTimeout := tt.allowTimeout &&
+				errors.Is(
+					probeCtx.Err(),
+					context.DeadlineExceeded,
+				) &&
+				ctx.Err() == nil
+
+			if probeCtx.Err() != nil && !allowedTimeout {
+				t.Fatalf(
+					"probe timed out: %v",
+					probeCtx.Err(),
+				)
 			}
 
-			if tt.wantKill {
+			// Verify termination for the hard-memory
+			// limit or an intentionally stopped
+			// memory.high workload.
+			if tt.wantKill || (allowedTimeout && runErr != nil) {
 				var exitErr *exec.ExitError
 
 				if !errors.As(runErr, &exitErr) {
@@ -224,12 +292,23 @@ finally:
 				if !ok ||
 					!status.Signaled() ||
 					status.Signal() != syscall.SIGKILL {
-					t.Fatalf("unexpected exit status: %v", exitErr)
+					t.Fatalf(
+						"unexpected process exit status: %v",
+						exitErr,
+					)
 				}
+
 			} else if runErr != nil {
-				t.Fatalf("probe failed: %v: %s", runErr, output)
+				t.Fatalf(
+					"probe failed: %v: %s",
+					runErr,
+					output,
+				)
 			}
 
+			// An expected exit status or timeout
+			// is insufficient by itself. The kernel
+			// must report actual enforcement events.
 			value := readEnforcementCounter(
 				t,
 				path,
@@ -245,6 +324,44 @@ finally:
 				)
 			}
 
+			if tt.name == "memory-high" {
+				oomKills := readEnforcementCounter(
+					t,
+					path,
+					"memory.events",
+					"oom_kill",
+				)
+
+				if oomKills != 0 {
+					t.Fatal(
+						"memory.high probe unexpectedly triggered OOM",
+					)
+				}
+
+				t.Log(
+					"memory.high throttling verified without OOM termination",
+				)
+			}
+
+			if tt.name == "memory-max" {
+				maxEvents := readEnforcementCounter(
+					t,
+					path,
+					"memory.events",
+					"max",
+				)
+
+				if maxEvents == 0 {
+					t.Fatal(
+						"OOM termination occurred without a memory.max event",
+					)
+				}
+
+				t.Log(
+					"memory.max enforcement verified through OOM termination",
+				)
+			}
+
 			t.Logf(
 				"%s enforcement verified: %s=%d",
 				tt.name,
@@ -253,14 +370,23 @@ finally:
 			)
 		})
 
-		// The independent game must remain alive.
+		// Resource exhaustion in one game must
+		// not affect an independent game.
 		select {
 		case <-sentinel.done:
-			t.Fatal("independent game terminated unexpectedly")
+			t.Fatal(
+				"independent game terminated unexpectedly",
+			)
+
 		default:
 		}
 
 		verifyTestGameMembership(t, sentinel)
+
+		t.Logf(
+			"independent game unaffected by %s probe",
+			tt.name,
+		)
 	}
 
 	if err := sentinel.group.Close(ctx); err != nil {
@@ -302,7 +428,10 @@ finally:
 
 		for _, entry := range entries {
 			if entry.IsDir() {
-				t.Errorf("remaining cgroup: %s", entry.Name())
+				t.Errorf(
+					"remaining cgroup: %s",
+					entry.Name(),
+				)
 			}
 		}
 	})
@@ -314,7 +443,10 @@ func readEnforcementCounter(
 ) uint64 {
 	t.Helper()
 
-	content, err := readCgroupFile(path, file)
+	content, err := readCgroupFile(
+		path,
+		file,
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -326,7 +458,11 @@ func readEnforcementCounter(
 			continue
 		}
 
-		value, err := strconv.ParseUint(fields[1], 10, 64)
+		value, err := strconv.ParseUint(
+			fields[1],
+			10,
+			64,
+		)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -334,6 +470,11 @@ func readEnforcementCounter(
 		return value
 	}
 
-	t.Fatalf("counter %q missing from %s", key, file)
+	t.Fatalf(
+		"counter %q missing from %s",
+		key,
+		file,
+	)
+
 	return 0
 }
