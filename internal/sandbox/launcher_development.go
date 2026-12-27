@@ -30,33 +30,41 @@ func (l *developmentLauncher) Build(
 		)
 	}
 
-	term := cfg.Terminal
+	return Command{
+		Binary:     cfg.Binary,
+		WorkingDir: cfg.WorkspaceDir,
+		Env: BuildDevelopmentEnvironment(
+			cfg.Terminal,
+			cfg.WorkspaceDir,
+		),
+	}, nil
+}
 
+// BuildDevelopmentEnvironment constructs the restricted
+// environment for direct development game execution.
+func BuildDevelopmentEnvironment(
+	term string,
+	workspaceDir string,
+) []string {
 	if !validTerminalType.MatchString(term) {
 		term = "xterm-256color"
 	}
 
-	return Command{
-		Binary: cfg.Binary,
+	return []string{
+		"TERM=" + term,
+		"COLORTERM=truecolor",
+		"LANG=C.UTF-8",
+		"HOME=" + workspaceDir,
+		"TMPDIR=" + workspaceDir,
 
-		WorkingDir: cfg.WorkspaceDir,
+		"ARCADE_SCORE_FILE=" + filepath.Join(
+			workspaceDir,
+			"score.txt",
+		),
 
-		Env: []string{
-			"TERM=" + term,
-			"COLORTERM=truecolor",
-			"LANG=C.UTF-8",
-			"HOME=" + cfg.WorkspaceDir,
-			"TMPDIR=" + cfg.WorkspaceDir,
-
-			"ARCADE_SCORE_FILE=" + filepath.Join(
-				cfg.WorkspaceDir,
-				"score.txt",
-			),
-
-			"ARCADE_CONTEXT_FILE=" + filepath.Join(
-				cfg.WorkspaceDir,
-				"context.json",
-			),
-		},
-	}, nil
+		"ARCADE_CONTEXT_FILE=" + filepath.Join(
+			workspaceDir,
+			"context.json",
+		),
+	}
 }

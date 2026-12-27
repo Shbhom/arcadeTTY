@@ -8,7 +8,6 @@ import (
 	"io"
 	"log"
 	"os"
-	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/ssh"
@@ -261,21 +260,24 @@ func (c *managedGameCommand) Run() (runErr error) {
 		term = spty.Term
 	}
 
-	env := buildGameEnvironment(term, w)
-
 	id := rand.Text()
+
+	cfg, err := prepareGameProcessConfig(
+		gameSandboxLauncher,
+		id,
+		binary,
+		term,
+		w,
+		size.Rows,
+		size.Cols,
+	)
+	if err != nil {
+		return err
+	}
 
 	p, err := gameProcessManager.StartTracked(
 		ctx,
-		process.Config{
-			ID:          id,
-			Binary:      binary,
-			Env:         env,
-			Rows:        size.Rows,
-			Cols:        size.Cols,
-			GracePeriod: 3 * time.Second,
-			WorkingDir:  w.Path(),
-		},
+		cfg,
 	)
 
 	managedProcess = p
@@ -284,10 +286,11 @@ func (c *managedGameCommand) Run() (runErr error) {
 	}
 
 	log.Printf(
-		"game started: id=%s pid=%d binary=%s",
+		"game started: id=%s pid=%d binary=%s launcher=%s",
 		id,
 		p.Info().PID,
 		binary,
+		cfg.Binary,
 	)
 	score, err := finalizeGame(
 		func() error {

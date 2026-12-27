@@ -21,6 +21,7 @@ import (
 	"github.com/shubhom/arcadeTTY/internal/lifecycle"
 	"github.com/shubhom/arcadeTTY/internal/process"
 	"github.com/shubhom/arcadeTTY/internal/resources"
+	"github.com/shubhom/arcadeTTY/internal/sandbox"
 	gossh "golang.org/x/crypto/ssh"
 )
 
@@ -30,9 +31,11 @@ const (
 )
 
 var (
-	gameProcessManager *process.Manager
-	appLifecycle       = lifecycle.New()
-	sessionLifecycle   = lifecycle.New()
+	gameProcessManager  *process.Manager
+	gameSandboxLauncher sandbox.Launcher
+
+	appLifecycle     = lifecycle.New()
+	sessionLifecycle = lifecycle.New()
 )
 
 func main() {
@@ -49,6 +52,12 @@ func run() error {
 		"ARCADE_HOST_KEY",
 		".ssh/arcade_ed25519",
 	)
+	launcher, err := newGameSandboxLauncher(
+		sandbox.NewLauncher,
+	)
+	if err != nil {
+		return err
+	}
 
 	if err := os.MkdirAll(
 		filepath.Dir(hostKeyPath),
@@ -71,6 +80,7 @@ func run() error {
 	}
 
 	gameProcessManager = manager
+	gameSandboxLauncher = launcher
 
 	mode := env("ARCADE_ENV", "development")
 
@@ -83,6 +93,18 @@ func run() error {
 	}
 
 	log.Println("[resources] automatic cleanup recovery enabled")
+
+	log.Printf("[sandbox] environment=%s", mode)
+
+	if mode == "development" {
+		log.Println(
+			"[sandbox] WARNING: game sandboxing is disabled",
+		)
+	} else {
+		log.Println(
+			"[sandbox] Bubblewrap launcher initialized",
+		)
+	}
 
 	server, err := wish.NewServer(
 		wish.WithAddress(addr),
