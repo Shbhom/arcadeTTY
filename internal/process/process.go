@@ -33,8 +33,13 @@ type Process struct {
 	stopOnce  sync.Once
 	closeOnce sync.Once
 
-	stopErr  error
-	closeErr error
+	cleanupMu sync.Mutex
+
+	stopErr     error
+	closeErr    error
+	terminalErr error
+
+	resourceCleaned bool
 
 	cmd           *exec.Cmd
 	master        *os.File
@@ -323,6 +328,75 @@ func (p *Process) Resize(rows, cols uint16) error {
 	return resizePTY(p.master, rows, cols)
 }
 
+// attemptCleanup performs the retryable portion of cleanup.
+//
+// The caller must hold cleanupMu.
+func (p *Process) attemptCleanup() {
+	p.setCleanupState(CleanupRunning)
+
+	var resourceErr error
+
+	if !p.resourceCleaned {
+		resourceCtx, resourceCancel := context.WithTimeout(
+			context.Background(),
+			defaultCleanupTimeout,
+		)
+
+		resourceErr = p.closeResourceGroup(resourceCtx)
+		resourceCancel()
+
+		if resourceErr == nil {
+			p.resourceCleaned = true
+		}
+	}
+
+	waitCtx, waitCancel := context.WithTimeout(
+		context.Background(),
+		defaultCleanupTimeout,
+	)
+	defer waitCancel()
+
+	_, waitErr := p.WaitContext(waitCtx)
+
+	if waitErr != nil {
+		waitErr = fmt.Errorf(
+			"wait for process %d during cleanup: %w",
+			p.Info().PID,
+			waitErr,
+		)
+	}
+
+	if resourceErr != nil || waitErr != nil {
+		p.closeErr = errors.Join(
+			p.stopErr,
+			p.terminalErr,
+			resourceErr,
+			waitErr,
+		)
+
+		p.setCleanupState(CleanupFailed)
+		return
+	}
+
+	if p.stopErr != nil {
+		slog.Warn(
+			"process cleaned up despite termination errors",
+			"process_id", p.Info().ID,
+			"pid", p.Info().PID,
+			"error", p.stopErr,
+		)
+	}
+
+	p.closeErr = p.terminalErr
+
+	if p.closeErr != nil {
+		p.setCleanupState(CleanupFailed)
+		return
+	}
+
+	p.setCleanupState(CleanupSucceeded)
+}
+
 // Close terminates the process and releases its terminal
 // and resource group.
 //
@@ -330,82 +404,44 @@ func (p *Process) Resize(rows, cols uint16) error {
 // Close after a normal process exit.
 func (p *Process) Close() error {
 	p.closeOnce.Do(func() {
+		p.cleanupMu.Lock()
+		defer p.cleanupMu.Unlock()
+		defer close(p.cleanupDone)
+
 		p.setCleanupState(CleanupRunning)
 
-		defer func() {
-			if p.closeErr != nil {
-				p.setCleanupState(CleanupFailed)
-			} else {
-				p.setCleanupState(CleanupSucceeded)
-			}
-
-			close(p.cleanupDone)
-		}()
-
-		stopErr := p.Stop()
-
-		var terminalErr error
+		// Termination and PTY closure are one-time operations.
+		_ = p.Stop()
 
 		if p.master != nil {
-			terminalErr = p.master.Close()
+			p.terminalErr = p.master.Close()
 		}
 
-		// Release the resource group using an independent
-		// context, even if the session has been cancelled.
-		resourceCtx, resourceCancel := context.WithTimeout(
-			context.Background(),
-			defaultCleanupTimeout,
-		)
-
-		resourceErr := p.closeResourceGroup(resourceCtx)
-		resourceCancel()
-
-		// Always attempt to reap the main process, even
-		// when resource cleanup has failed.
-		waitCtx, waitCancel := context.WithTimeout(
-			context.Background(),
-			defaultCleanupTimeout,
-		)
-		defer waitCancel()
-
-		_, waitErr := p.WaitContext(waitCtx)
-
-		if waitErr != nil {
-			p.closeErr = errors.Join(
-				stopErr,
-				terminalErr,
-				resourceErr,
-				fmt.Errorf(
-					"wait for process %d during cleanup: %w",
-					p.Info().PID,
-					waitErr,
-				),
-			)
-
-			return
-		}
-
-		if resourceErr != nil {
-			p.closeErr = errors.Join(
-				stopErr,
-				terminalErr,
-				resourceErr,
-			)
-
-			return
-		}
-
-		if stopErr != nil {
-			slog.Warn(
-				"process cleaned up despite termination errors",
-				"process_id", p.Info().ID,
-				"pid", p.Info().PID,
-				"error", stopErr,
-			)
-		}
-
-		p.closeErr = terminalErr
+		p.attemptCleanup()
 	})
+
+	p.cleanupMu.Lock()
+	defer p.cleanupMu.Unlock()
+
+	return p.closeErr
+}
+
+// RetryCleanup retries an unsuccessful cleanup attempt.
+//
+// It does not repeat process termination or PTY closure.
+// Concurrent cleanup attempts are serialized.
+func (p *Process) RetryCleanup() error {
+	// Ensure the initial cleanup attempt has completed.
+	_ = p.Close()
+
+	p.cleanupMu.Lock()
+	defer p.cleanupMu.Unlock()
+
+	if p.Info().CleanupState == CleanupSucceeded {
+		return nil
+	}
+
+	p.attemptCleanup()
 
 	return p.closeErr
 }

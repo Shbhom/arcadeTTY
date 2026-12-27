@@ -1224,3 +1224,216 @@ func TestProcessResourceCleanupState(t *testing.T) {
 		})
 	}
 }
+
+func TestProcessResourceCleanupRetry(t *testing.T) {
+	cleanupErr := errors.New("temporary resource cleanup failure")
+
+	group := &recordingResourceGroup{
+		closeErr: cleanupErr,
+	}
+
+	controller := &recordingResourceController{
+		group: group,
+	}
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		5*time.Second,
+	)
+	defer cancel()
+
+	p, err := startWithController(
+		ctx,
+		Config{
+			ID:     "cleanup-retry-test",
+			Binary: "/bin/sh",
+			Args:   []string{"-c", "exit 0"},
+		},
+		controller,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		_ = p.Close()
+	})
+
+	if _, err := p.WaitContext(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Initial cleanup fails.
+	if err := p.Close(); !errors.Is(err, cleanupErr) {
+		t.Fatalf("expected cleanup failure, got %v", err)
+	}
+
+	if got := p.Info().CleanupState; got != CleanupFailed {
+		t.Fatalf("unexpected cleanup state: %q", got)
+	}
+
+	if group.killCalls != 1 || group.closeCalls != 1 {
+		t.Fatalf(
+			"unexpected initial calls: kill=%d close=%d",
+			group.killCalls,
+			group.closeCalls,
+		)
+	}
+
+	// Ordinary Close must not initiate another attempt.
+	for i := 0; i < 10; i++ {
+		if err := p.Close(); !errors.Is(err, cleanupErr) {
+			t.Fatalf("unexpected repeated Close result: %v", err)
+		}
+	}
+
+	if group.closeCalls != 1 {
+		t.Fatal("Close unexpectedly retried cleanup")
+	}
+
+	// An explicit retry fails while the fault persists.
+	if err := p.RetryCleanup(); !errors.Is(err, cleanupErr) {
+		t.Fatalf("expected retry failure, got %v", err)
+	}
+
+	if got := p.Info().CleanupState; got != CleanupFailed {
+		t.Fatalf("unexpected state after failed retry: %q", got)
+	}
+
+	if group.closeCalls != 2 {
+		t.Fatalf("expected two cleanup attempts, got %d", group.closeCalls)
+	}
+
+	// Simulate recovery from the temporary failure.
+	group.closeErr = nil
+
+	if err := p.RetryCleanup(); err != nil {
+		t.Fatalf("cleanup recovery failed: %v", err)
+	}
+
+	if got := p.Info().CleanupState; got != CleanupSucceeded {
+		t.Fatalf("unexpected recovered state: %q", got)
+	}
+
+	if group.closeCalls != 3 {
+		t.Fatalf("expected three cleanup attempts, got %d", group.closeCalls)
+	}
+
+	// Successful cleanup must remain idempotent.
+	for i := 0; i < 10; i++ {
+		if err := p.Close(); err != nil {
+			t.Fatalf("Close after recovery: %v", err)
+		}
+
+		if err := p.RetryCleanup(); err != nil {
+			t.Fatalf("retry after recovery: %v", err)
+		}
+	}
+
+	if group.killCalls != 1 {
+		t.Fatalf("termination repeated %d times", group.killCalls)
+	}
+
+	if group.closeCalls != 3 {
+		t.Fatalf("successful cleanup repeated: %d", group.closeCalls)
+	}
+
+	if p.PTY().Fd() != ^uintptr(0) {
+		t.Fatal("PTY descriptor remains open")
+	}
+}
+
+func TestProcessResourceConcurrentCleanupRetry(t *testing.T) {
+	cleanupErr := errors.New("temporary cleanup failure")
+
+	group := &recordingResourceGroup{
+		closeErr: cleanupErr,
+	}
+
+	controller := &recordingResourceController{
+		group: group,
+	}
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		5*time.Second,
+	)
+	defer cancel()
+
+	p, err := startWithController(
+		ctx,
+		Config{
+			ID:     "concurrent-cleanup-retry",
+			Binary: "/bin/sh",
+			Args:   []string{"-c", "exit 0"},
+		},
+		controller,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		_ = p.Close()
+	})
+
+	if _, err := p.WaitContext(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := p.Close(); !errors.Is(err, cleanupErr) {
+		t.Fatalf("expected initial cleanup failure: %v", err)
+	}
+
+	// Remove the failure before starting concurrent callers.
+	group.closeErr = nil
+
+	const callers = 20
+
+	var wg sync.WaitGroup
+
+	start := make(chan struct{})
+	results := make(chan error, callers)
+
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			<-start
+
+			results <- p.RetryCleanup()
+		}()
+	}
+
+	close(start)
+
+	wg.Wait()
+	close(results)
+
+	for err := range results {
+		if err != nil {
+			t.Errorf("concurrent retry failed: %v", err)
+		}
+	}
+
+	if got := p.Info().CleanupState; got != CleanupSucceeded {
+		t.Fatalf("unexpected final cleanup state: %q", got)
+	}
+
+	if group.killCalls != 1 {
+		t.Fatalf("unexpected termination count: %d", group.killCalls)
+	}
+
+	if group.closeCalls != 2 {
+		t.Fatalf(
+			"expected initial attempt and one recovery attempt, got %d",
+			group.closeCalls,
+		)
+	}
+
+	if p.PTY().Fd() != ^uintptr(0) {
+		t.Fatal("PTY descriptor remains open")
+	}
+}
