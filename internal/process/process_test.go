@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"errors"
-	"os"
 	"os/exec"
 	"sync"
 	"syscall"
@@ -481,7 +480,7 @@ func TestProcessRepeatedClose(t *testing.T) {
 	t.Log("100 repeated cleanup calls succeeded")
 }
 
-func TestProcessCloseErrorPropagation(t *testing.T) {
+func TestProcessCloseAlreadyClosedPTY(t *testing.T) {
 	p, err := Start(context.Background(), Config{
 		ID:          t.Name(),
 		Binary:      "/bin/sh",
@@ -492,40 +491,43 @@ func TestProcessCloseErrorPropagation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Deliberately close the terminal before
-	// the process manager attempts cleanup.
+	t.Cleanup(func() {
+		_ = p.Close()
+	})
+
+	// Deliberately close the terminal before cleanup.
 	if err := p.PTY().Close(); err != nil {
 		t.Fatal(err)
 	}
 
-	firstErr := p.Close()
-
-	if firstErr == nil {
-		t.Fatal("expected a terminal cleanup error")
+	if err := p.Close(); err != nil {
+		t.Fatalf("unexpected cleanup error: %v", err)
 	}
 
-	if !errors.Is(firstErr, os.ErrClosed) {
-		t.Fatalf("unexpected cleanup error: %v", firstErr)
-	}
-
-	// Cleanup must still terminate the process.
 	select {
 	case <-p.Done():
 	default:
 		t.Fatal("process has not exited")
 	}
 
-	// Repeated calls must return the original result.
-	for i := 0; i < 10; i++ {
-		if err := p.Close(); err != firstErr {
-			t.Fatalf(
-				"cleanup result changed: %v",
-				err,
-			)
-		}
+	select {
+	case <-p.CleanupDone():
+	default:
+		t.Fatal("cleanup completion was not published")
 	}
 
-	t.Logf("cleanup error correctly propagated: %v", firstErr)
+	select {
+	case <-p.CleanupSucceeded():
+	default:
+		t.Fatal("cleanup success was not published")
+	}
+
+	// Repeated cleanup must remain successful.
+	for i := 0; i < 10; i++ {
+		if err := p.Close(); err != nil {
+			t.Fatalf("cleanup result changed: %v", err)
+		}
+	}
 }
 
 func TestCleanupDoneAfterNormalExit(t *testing.T) {
@@ -614,28 +616,39 @@ func TestCleanupDoneAfterTermination(t *testing.T) {
 }
 
 func TestCleanupDoneAfterCleanupError(t *testing.T) {
-	p, err := Start(context.Background(), Config{
-		ID:          t.Name(),
-		Binary:      "/bin/sleep",
-		Args:        []string{"60"},
-		GracePeriod: 200 * time.Millisecond,
-	})
+	expectedErr := errors.New("resource cleanup failed")
+
+	group := &recordingResourceGroup{
+		closeErr: expectedErr,
+	}
+
+	controller := &recordingResourceController{
+		group: group,
+	}
+
+	p, err := startWithController(
+		context.Background(),
+		Config{
+			ID:          t.Name(),
+			Binary:      "/bin/sleep",
+			Args:        []string{"60"},
+			GracePeriod: 200 * time.Millisecond,
+		},
+		controller,
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	t.Cleanup(func() {
-		_ = p.Close()
+		group.closeErr = nil
+		_ = p.RetryCleanup()
 	})
 
-	// Intentionally inject a PTY cleanup error.
-	if err := p.PTY().Close(); err != nil {
-		t.Fatal(err)
-	}
+	firstErr := p.Close()
 
-	err = p.Close()
-	if !errors.Is(err, os.ErrClosed) {
-		t.Fatalf("expected os.ErrClosed, got %v", err)
+	if !errors.Is(firstErr, expectedErr) {
+		t.Fatalf("unexpected cleanup error: %v", firstErr)
 	}
 
 	select {
@@ -648,5 +661,39 @@ func TestCleanupDoneAfterCleanupError(t *testing.T) {
 	case <-p.Done():
 	default:
 		t.Fatal("process was not reaped")
+	}
+
+	select {
+	case <-p.CleanupSucceeded():
+		t.Fatal("failed cleanup reported as successful")
+	default:
+	}
+
+	// Repeated Close calls must preserve the error.
+	for i := 0; i < 10; i++ {
+		if err := p.Close(); err != firstErr {
+			t.Fatalf("cleanup result changed: %v", err)
+		}
+	}
+
+	if group.closeCalls != 1 {
+		t.Fatal("repeated Close unexpectedly retried cleanup")
+	}
+
+	// Simulate successful resource recovery.
+	group.closeErr = nil
+
+	if err := p.RetryCleanup(); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-p.CleanupSucceeded():
+	default:
+		t.Fatal("successful recovery was not published")
+	}
+
+	if group.closeCalls != 2 {
+		t.Fatal("unexpected resource cleanup count")
 	}
 }

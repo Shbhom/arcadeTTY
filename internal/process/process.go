@@ -44,6 +44,8 @@ type Process struct {
 	cmd           *exec.Cmd
 	master        *os.File
 	resourceGroup resources.Group
+
+	cleanupSucceeded chan struct{}
 }
 
 // Start starts a process using the development resource
@@ -132,6 +134,7 @@ func startWithController(
 			CleanupState: CleanupPending,
 			ExitCode:     -1,
 		},
+		cleanupSucceeded: make(chan struct{}),
 	}
 
 	master, err := startPTY(cmd, cfg.Rows, cfg.Cols)
@@ -151,6 +154,12 @@ func startWithController(
 	go p.watchContext(ctx)
 
 	return p, nil
+}
+
+// CleanupSucceeded returns a channel that closes only
+// after successful process and resource cleanup.
+func (p *Process) CleanupSucceeded() <-chan struct{} {
+	return p.cleanupSucceeded
 }
 
 func closeStartupResourceGroup(group resources.Group) error {
@@ -395,6 +404,7 @@ func (p *Process) attemptCleanup() {
 	}
 
 	p.setCleanupState(CleanupSucceeded)
+	close(p.cleanupSucceeded)
 }
 
 // Close terminates the process and releases its terminal
@@ -415,6 +425,12 @@ func (p *Process) Close() error {
 
 		if p.master != nil {
 			p.terminalErr = p.master.Close()
+
+			// An already-closed terminal does not represent
+			// an outstanding resource.
+			if errors.Is(p.terminalErr, os.ErrClosed) {
+				p.terminalErr = nil
+			}
 		}
 
 		p.attemptCleanup()

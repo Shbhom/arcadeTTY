@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -293,7 +292,7 @@ func TestManagerShutdown(t *testing.T) {
 	}
 }
 
-func TestManagerShutdownErrorPropagation(t *testing.T) {
+func TestManagerShutdownAlreadyClosedPTY(t *testing.T) {
 	m := NewManager()
 
 	processes := make([]*Process, 0, 3)
@@ -334,36 +333,30 @@ func TestManagerShutdownErrorPropagation(t *testing.T) {
 	)
 	defer cancel()
 
-	err := m.Shutdown(ctx)
-
-	if err == nil {
-		t.Fatal("expected shutdown cleanup errors")
-	}
-
-	if !errors.Is(err, os.ErrClosed) {
+	if err := m.Shutdown(ctx); err != nil {
 		t.Fatalf("unexpected shutdown error: %v", err)
 	}
 
-	for _, id := range []string{"game-1", "game-2"} {
-		if !strings.Contains(err.Error(), id) {
-			t.Errorf("missing cleanup error for %s", id)
-		}
-	}
-
-	// Every game must terminate, including the
-	// one that did not encounter a cleanup error.
 	for _, p := range processes {
 		select {
 		case <-p.Done():
 		default:
+			t.Errorf("process %s has not exited", p.Info().ID)
+		}
+
+		select {
+		case <-p.CleanupSucceeded():
+		default:
 			t.Errorf(
-				"process %s has not exited",
+				"process %s cleanup did not succeed",
 				p.Info().ID,
 			)
 		}
 	}
 
-	t.Logf("combined shutdown errors: %v", err)
+	if m.Count() != 0 {
+		t.Fatal("registry contains cleaned processes")
+	}
 }
 
 func TestManagerShutdownDeadline(t *testing.T) {
@@ -695,11 +688,13 @@ func TestManagerRetainsUnreapedProcess(t *testing.T) {
 	m := NewManager()
 
 	p := &Process{
-		done:        make(chan struct{}),
-		cleanupDone: make(chan struct{}),
+		done:             make(chan struct{}),
+		cleanupDone:      make(chan struct{}),
+		cleanupSucceeded: make(chan struct{}),
 		info: Info{
-			ID:    "pending-process",
-			State: StateStopping,
+			ID:           "pending-process",
+			State:        StateStopping,
+			CleanupState: CleanupPending,
 		},
 	}
 
@@ -714,8 +709,9 @@ func TestManagerRetainsUnreapedProcess(t *testing.T) {
 		m.watch(p.info.ID, p)
 	}()
 
-	// Simulate a completed cleanup attempt while
-	// the OS process has not yet been reaped.
+	// Simulate an unsuccessful cleanup attempt
+	// while the OS process remains unreaped.
+	p.setCleanupState(CleanupFailed)
 	close(p.cleanupDone)
 
 	select {
@@ -724,25 +720,40 @@ func TestManagerRetainsUnreapedProcess(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 
-	count := m.Count()
+	if m.Count() != 1 {
+		t.Fatal("unreaped process was deregistered")
+	}
 
 	// Simulate eventual process termination.
+	p.mu.Lock()
+	p.info.State = StateExited
 	close(p.done)
+	p.mu.Unlock()
+
+	// Process exit alone must not release ownership
+	// while resource cleanup remains unresolved.
+	select {
+	case <-watchDone:
+		t.Fatal("watcher finished before successful cleanup")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	if m.Count() != 1 {
+		t.Fatal("process deregistered before successful cleanup")
+	}
+
+	// Simulate a successful cleanup retry.
+	p.setCleanupState(CleanupRunning)
+	p.setCleanupState(CleanupSucceeded)
+	close(p.cleanupSucceeded)
 
 	select {
 	case <-watchDone:
 	case <-time.After(3 * time.Second):
-		t.Fatal("watcher did not finish after process exit")
-	}
-
-	if count != 1 {
-		t.Fatalf(
-			"unreaped process was deregistered: count=%d",
-			count,
-		)
+		t.Fatal("watcher did not finish after successful cleanup")
 	}
 
 	if m.Count() != 0 {
-		t.Fatal("registry not empty after both signals")
+		t.Fatal("registry not empty after successful cleanup")
 	}
 }
