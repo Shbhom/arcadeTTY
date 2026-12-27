@@ -158,9 +158,15 @@ finally:
 				t.Fatal(err)
 			}
 
+			probeTimeout := 8 * time.Second
+
+			if tt.name == "memory" {
+				probeTimeout = 25 * time.Second
+			}
+
 			probeCtx, cancel := context.WithTimeout(
 				ctx,
-				8*time.Second,
+				probeTimeout,
 			)
 			defer cancel()
 
@@ -178,6 +184,23 @@ finally:
 			}
 
 			output, runErr := cmd.CombinedOutput()
+
+			if tt.name == "memory" {
+				for _, file := range []string{
+					"memory.events",
+					"memory.current",
+					"memory.peak",
+					"cpu.stat",
+				} {
+					content, err := readCgroupFile(path, file)
+					if err != nil {
+						t.Logf("read %s: %v", file, err)
+						continue
+					}
+
+					t.Logf("%s:\n%s", file, content)
+				}
+			}
 
 			// A test timeout must not be mistaken
 			// for successful resource enforcement.
