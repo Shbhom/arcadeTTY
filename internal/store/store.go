@@ -1,4 +1,4 @@
-package arcade
+package store
 
 import (
 	"context"

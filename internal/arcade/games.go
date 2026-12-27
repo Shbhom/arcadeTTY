@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	dbstore "github.com/shubhom/arcadeTTY/internal/store"
 	"io"
 	"log"
 	"os"
@@ -52,8 +53,8 @@ type gameContextJSON struct {
 
 func buildGameContext(
 	ctx context.Context,
-	store *Store,
-	user *User,
+	store *dbstore.Store,
+	user *dbstore.User,
 	gameSlug, gameName string,
 ) (gameContextJSON, error) {
 	top, err := store.TopScoresWithNames(ctx, gameSlug, 10)
@@ -94,8 +95,8 @@ type managedGameCommand struct {
 	gameSlug string
 	gameName string
 
-	store *Store
-	user  User
+	store *dbstore.Store
+	user  dbstore.User
 
 	score int
 

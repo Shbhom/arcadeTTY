@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	dbstore "github.com/shubhom/arcadeTTY/internal/store"
 	"log"
 	"net"
 	"os"
@@ -71,7 +72,7 @@ func run() error {
 		return fmt.Errorf("host key directory: %w", err)
 	}
 
-	store, err := OpenStore(dbPath)
+	store, err := dbstore.OpenStore(dbPath)
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
 	}
@@ -235,7 +236,7 @@ func publicKeyAuth(ctx ssh.Context, key ssh.PublicKey) bool {
 	return true
 }
 
-func teaHandler(store *Store) bubbletea.Handler {
+func teaHandler(store *dbstore.Store) bubbletea.Handler {
 	return func(sess ssh.Session) (tea.Model, []tea.ProgramOption) {
 		// Temporary debug logging for native PTY verification.
 		terminal, _, accepted := sess.Pty()

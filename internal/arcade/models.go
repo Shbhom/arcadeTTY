@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	dbstore "github.com/shubhom/arcadeTTY/internal/store"
 	"regexp"
 	"strings"
 	"time"
@@ -111,7 +112,7 @@ func (m errorModel) View() tea.View {
 
 type onboardingModel struct {
 	windowSized
-	store         *Store
+	store         *dbstore.Store
 	session       ssh.Session
 	fingerprint   string
 	publicKey     string
@@ -121,7 +122,7 @@ type onboardingModel struct {
 }
 
 func newOnboardingModel(
-	store *Store,
+	store *dbstore.Store,
 	fingerprint string,
 	publicKey string,
 	sess ssh.Session,
@@ -177,7 +178,7 @@ func (m *onboardingModel) handleKey(key tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			username,
 		)
 		if err != nil {
-			if errors.Is(err, ErrUsernameTaken) {
+			if errors.Is(err, dbstore.ErrUsernameTaken) {
 				m.errMsg = "That username is already taken"
 			} else {
 				m.errMsg = "Could not create account"
@@ -269,16 +270,16 @@ type menuItem struct {
 
 type menuModel struct {
 	windowSized
-	store     *Store
+	store     *dbstore.Store
 	session   ssh.Session
-	user      *User
+	user      *dbstore.User
 	items     []menuItem
 	cursor    int
 	gameCount int
 	notice    string
 }
 
-func newMenuModel(store *Store, user *User, sess ssh.Session, ws ...windowSized) *menuModel {
+func newMenuModel(store *dbstore.Store, user *dbstore.User, sess ssh.Session, ws ...windowSized) *menuModel {
 	var size windowSized
 	if len(ws) > 0 {
 		size = ws[0]
@@ -455,18 +456,18 @@ func (m *menuModel) View() tea.View {
 
 type scoresModel struct {
 	windowSized
-	store   *Store
+	store   *dbstore.Store
 	session ssh.Session
-	user    *User
+	user    *dbstore.User
 
-	games     []GameRow
+	games     []dbstore.GameRow
 	activeTab int
-	scores    map[string][]ScoreWithName
+	scores    map[string][]dbstore.ScoreWithName
 	userBests map[string]int
 	errMsg    string
 }
 
-func newScoresModel(store *Store, user *User, sess ssh.Session, ws ...windowSized) *scoresModel {
+func newScoresModel(store *dbstore.Store, user *dbstore.User, sess ssh.Session, ws ...windowSized) *scoresModel {
 	var size windowSized
 	if len(ws) > 0 {
 		size = ws[0]
@@ -477,7 +478,7 @@ func newScoresModel(store *Store, user *User, sess ssh.Session, ws ...windowSize
 		store:       store,
 		session:     sess,
 		user:        user,
-		scores:      make(map[string][]ScoreWithName),
+		scores:      make(map[string][]dbstore.ScoreWithName),
 		userBests:   make(map[string]int),
 	}
 
@@ -657,15 +658,15 @@ func (m *scoresModel) View() tea.View {
 
 type renameModel struct {
 	windowSized
-	store         *Store
+	store         *dbstore.Store
 	session       ssh.Session
-	user          *User
+	user          *dbstore.User
 	username      string
 	errMsg        string
 	cursorVisible bool
 }
 
-func newRenameModel(store *Store, user *User, sess ssh.Session, ws ...windowSized) *renameModel {
+func newRenameModel(store *dbstore.Store, user *dbstore.User, sess ssh.Session, ws ...windowSized) *renameModel {
 	var size windowSized
 	if len(ws) > 0 {
 		size = ws[0]
@@ -717,7 +718,7 @@ func (m *renameModel) handleKey(key tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.user.ID,
 			username,
 		); err != nil {
-			if errors.Is(err, ErrUsernameTaken) {
+			if errors.Is(err, dbstore.ErrUsernameTaken) {
 				m.errMsg = "That username is already taken"
 			} else {
 				m.errMsg = "Could not update username"
