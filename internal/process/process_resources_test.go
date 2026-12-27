@@ -1437,3 +1437,192 @@ func TestProcessResourceConcurrentCleanupRetry(t *testing.T) {
 		t.Fatal("PTY descriptor remains open")
 	}
 }
+
+func TestManagerResourceCleanupRetention(t *testing.T) {
+	expectedErr := errors.New("resource cleanup failed")
+
+	group := &recordingResourceGroup{
+		closeErr: expectedErr,
+	}
+
+	controller := &recordingResourceController{
+		group: group,
+	}
+
+	m, err := NewManagerWithController(controller)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		5*time.Second,
+	)
+	defer cancel()
+
+	cfg := Config{
+		ID:     "retained-game",
+		Binary: "/bin/sh",
+		Args:   []string{"-c", "exit 0"},
+	}
+
+	p, err := m.Start(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		group.closeErr = nil
+		_ = p.RetryCleanup()
+	})
+
+	if _, err := p.WaitContext(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := p.Close(); !errors.Is(err, expectedErr) {
+		t.Fatalf("unexpected cleanup error: %v", err)
+	}
+
+	select {
+	case <-p.CleanupDone():
+	default:
+		t.Fatal("initial cleanup attempt not published")
+	}
+
+	select {
+	case <-p.CleanupSucceeded():
+		t.Fatal("failed cleanup reported as successful")
+	default:
+	}
+
+	// Even an explicit deregistration attempt
+	// must not remove an unresolved process.
+	m.deregister(cfg.ID, p)
+
+	if m.Count() != 1 {
+		t.Fatal("failed cleanup lost manager ownership")
+	}
+
+	registered, exists := m.Get(cfg.ID)
+
+	if !exists || registered != p {
+		t.Fatal("original process registration lost")
+	}
+
+	// Prevent reuse while resources remain unresolved.
+	if _, err := m.Start(ctx, cfg); !errors.Is(
+		err,
+		ErrProcessExists,
+	) {
+		t.Fatalf("expected duplicate ID rejection: %v", err)
+	}
+
+	// A failed retry must preserve ownership.
+	if err := m.RetryCleanup(cfg.ID); !errors.Is(
+		err,
+		expectedErr,
+	) {
+		t.Fatalf("unexpected retry result: %v", err)
+	}
+
+	if m.Count() != 1 {
+		t.Fatal("failed retry lost manager ownership")
+	}
+
+	// Simulate recovery from the resource cleanup error.
+	group.closeErr = nil
+
+	if err := m.RetryCleanup(cfg.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-p.CleanupSucceeded():
+	default:
+		t.Fatal("successful cleanup was not published")
+	}
+
+	if m.Count() != 0 {
+		t.Fatal("successful cleanup retained registration")
+	}
+}
+
+func TestManagerResourceShutdownRetention(t *testing.T) {
+	expectedErr := errors.New("resource cleanup failed")
+
+	group := &recordingResourceGroup{
+		closeErr: expectedErr,
+	}
+
+	controller := &recordingResourceController{
+		group: group,
+	}
+
+	m, err := NewManagerWithController(controller)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		5*time.Second,
+	)
+	defer cancel()
+
+	p, err := m.Start(ctx, Config{
+		ID:     "shutdown-game",
+		Binary: "/bin/sh",
+		Args:   []string{"-c", "exit 0"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		group.closeErr = nil
+		_ = p.RetryCleanup()
+	})
+
+	if _, err := p.WaitContext(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := m.Shutdown(ctx); !errors.Is(
+		err,
+		expectedErr,
+	) {
+		t.Fatalf("unexpected shutdown result: %v", err)
+	}
+
+	if m.Count() != 1 {
+		t.Fatal("shutdown discarded unresolved resources")
+	}
+
+	if _, exists := m.Get("shutdown-game"); !exists {
+		t.Fatal("failed process was deregistered")
+	}
+
+	// Admission must remain closed.
+	if _, err := m.Start(ctx, Config{
+		ID:     "another-game",
+		Binary: "/bin/sh",
+	}); !errors.Is(err, ErrManagerClosed) {
+		t.Fatalf("unexpected admission result: %v", err)
+	}
+
+	// Cleanup retries remain possible after shutdown.
+	group.closeErr = nil
+
+	if err := m.RetryCleanup("shutdown-game"); err != nil {
+		t.Fatal(err)
+	}
+
+	if m.Count() != 0 {
+		t.Fatal("recovered process remains registered")
+	}
+
+	if err := m.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
