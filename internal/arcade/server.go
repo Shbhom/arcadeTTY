@@ -53,6 +53,16 @@ func run() error {
 		"ARCADE_HOST_KEY",
 		".ssh/arcade_ed25519",
 	)
+
+	admissions, err := newAdmissionState()
+	if err != nil {
+		return fmt.Errorf(
+			"initialize admission control: %w",
+			err,
+		)
+	}
+
+	defer admissions.closeAdmission()
 	launcher, err := newGameSandboxLauncher(
 		sandbox.NewLauncher,
 	)
@@ -125,14 +135,27 @@ func run() error {
 		)
 	}
 
+	log.Printf(
+		"[admission] sessions=%d games=%d waiting_sessions=%d queue_timeout=%s",
+		admissions.sessions.Snapshot().Limit,
+		admissions.games.Snapshot().Limit,
+		admissions.sessions.Snapshot().MaxWaiting,
+		admissions.waitTimeout,
+	)
+
 	server, err := wish.NewServer(
 		wish.WithAddress(addr),
 		wish.WithHostKeyPath(hostKeyPath),
 		wish.WithPublicKeyAuth(publicKeyAuth),
 		ssh.AllocatePty(),
 		wish.WithMiddleware(
-			managedTeaMiddleware(teaHandler(store)),
-			sessionAdmissionMiddleware(),
+			managedTeaMiddleware(
+				teaHandler(store, admissions),
+			),
+			sessionAdmissionMiddleware(
+				admissions.sessions,
+				admissions.waitTimeout,
+			),
 			activeterm.Middleware(),
 			logging.Middleware(),
 		),
@@ -184,6 +207,9 @@ func run() error {
 	}
 
 	// Prevent new admissions before closing the listener.
+	// Reject queued requests before closing lifecycle admission.
+	admissions.closeAdmission()
+
 	sessionLifecycle.CloseAdmission()
 	appLifecycle.CloseAdmission()
 
@@ -238,7 +264,10 @@ func publicKeyAuth(ctx ssh.Context, key ssh.PublicKey) bool {
 	return true
 }
 
-func teaHandler(store *dbstore.Store) bubbletea.Handler {
+func teaHandler(
+	store *dbstore.Store,
+	admissions *admissionState,
+) bubbletea.Handler {
 	return func(sess ssh.Session) (tea.Model, []tea.ProgramOption) {
 
 		launch := func(
@@ -251,6 +280,7 @@ func teaHandler(store *dbstore.Store) bubbletea.Handler {
 				user,
 				slug,
 				gameName,
+				admissions.games,
 			)
 		}
 		// Temporary debug logging for native PTY verification.

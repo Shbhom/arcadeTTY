@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 
+	"github.com/shubhom/arcadeTTY/internal/admission"
 	dbstore "github.com/shubhom/arcadeTTY/internal/store"
 
 	tea "charm.land/bubbletea/v2"
@@ -102,8 +103,9 @@ type managedGameCommand struct {
 
 	score int
 
-	stdin  io.Reader
-	stdout io.Writer
+	stdin    io.Reader
+	stdout   io.Writer
+	gameGate *admission.Gate
 }
 
 func (c *managedGameCommand) SetStdin(r io.Reader) {
@@ -213,6 +215,25 @@ func (c *managedGameCommand) Run() (runErr error) {
 	}
 
 	log.Printf("workspace created: path=%s", w.Path())
+
+	if c.gameGate == nil {
+		return errors.New("game admission is not initialized")
+	}
+
+	releaseGame, err := c.gameGate.TryAcquire(ctx)
+	if err != nil {
+		return err
+	}
+
+	// Combine capacity ownership with the existing game
+	// lifecycle ownership. Both must remain reserved until
+	// the existing deferred cleanup mechanism releases them.
+	releaseLifecycle := release
+
+	release = func() {
+		releaseGame()
+		releaseLifecycle()
+	}
 
 	var managedProcess *process.Process
 
@@ -356,6 +377,7 @@ func launchGame(
 	store *dbstore.Store,
 	user dbstore.User,
 	slug, gameName string,
+	gameGate *admission.Gate,
 ) tea.Cmd {
 	if appLifecycle.IsShuttingDown() {
 		return func() tea.Msg {
@@ -381,6 +403,7 @@ func launchGame(
 		gameName: gameName,
 		store:    store,
 		user:     user,
+		gameGate: gameGate,
 	}
 
 	return tea.Exec(cmd, func(err error) tea.Msg {

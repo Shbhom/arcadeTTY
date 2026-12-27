@@ -2,6 +2,8 @@ package arcade
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log"
 	"time"
 
@@ -10,18 +12,98 @@ import (
 	"charm.land/wish/v2"
 	"charm.land/wish/v2/bubbletea"
 	"github.com/creack/pty"
+	"github.com/shubhom/arcadeTTY/internal/admission"
 )
 
-func sessionAdmissionMiddleware() wish.Middleware {
+func sessionAdmissionMiddleware(
+	gate *admission.Gate,
+	waitTimeout time.Duration,
+) wish.Middleware {
 	return func(next ssh.Handler) ssh.Handler {
 		return func(sess ssh.Session) {
-			release, err := sessionLifecycle.Acquire()
+			releaseLifecycle, err := sessionLifecycle.Acquire()
 			if err != nil {
-				wish.Fatalln(sess, "ArcadeTTY is shutting down.")
+				wish.Fatalln(
+					sess,
+					"ArcadeTTY is shutting down.",
+				)
+				return
+			}
+
+			defer releaseLifecycle()
+
+			sessionPTY, _, accepted := sess.Pty()
+
+			// Non-interactive requests must not
+			// consume player admission slots.
+			if !accepted ||
+				sess.EmulatedPty() ||
+				sessionPTY.Slave == nil {
+				next(sess)
+				return
+			}
+
+			ctx := sess.Context()
+
+			release, err := gate.TryAcquire(ctx)
+
+			if errors.Is(err, admission.ErrCapacityReached) {
+				if _, writeErr := fmt.Fprintln(
+					sess,
+					"ArcadeTTY is full. Waiting for a slot...",
+				); writeErr != nil {
+					return
+				}
+
+				waitCtx, cancel := context.WithTimeout(
+					ctx,
+					waitTimeout,
+				)
+
+				release, err = gate.Acquire(waitCtx)
+
+				cancel()
+			}
+
+			if err != nil {
+				switch {
+				case errors.Is(err, admission.ErrAdmissionClosed):
+					wish.Fatalln(
+						sess,
+						"ArcadeTTY is shutting down.",
+					)
+
+				case errors.Is(err, admission.ErrQueueFull):
+					wish.Fatalln(
+						sess,
+						"The waiting queue is full. Try again later.",
+					)
+
+				case errors.Is(err, context.DeadlineExceeded):
+					wish.Fatalln(
+						sess,
+						"Waiting time exceeded. Try again later.",
+					)
+
+				case errors.Is(err, context.Canceled):
+					return
+
+				default:
+					wish.Fatalln(
+						sess,
+						"Could not admit session.",
+					)
+				}
+
 				return
 			}
 
 			defer release()
+
+			if ctx.Err() != nil ||
+				sessionLifecycle.IsShuttingDown() {
+				return
+			}
 
 			next(sess)
 		}
