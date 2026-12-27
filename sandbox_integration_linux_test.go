@@ -16,6 +16,7 @@ import (
 	"github.com/shubhom/arcadeTTY/internal/resources"
 	"github.com/shubhom/arcadeTTY/internal/sandbox"
 	"github.com/shubhom/arcadeTTY/internal/workspace"
+	"golang.org/x/sys/unix"
 )
 
 func TestLinuxSandboxSecurityIntegration(t *testing.T) {
@@ -89,6 +90,29 @@ func TestLinuxSandboxSecurityIntegration(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
+
+	// Keep a sensitive-looking but harmless host file
+	// open while launching the sandbox.
+	canaryFile, err := os.Open(canary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer canaryFile.Close()
+
+	flags, err := unix.FcntlInt(
+		canaryFile.Fd(),
+		unix.F_GETFD,
+		0,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if flags&unix.FD_CLOEXEC == 0 {
+		t.Fatal("host canary is missing close-on-exec")
+	}
+
+	t.Log("host canary descriptor open with FD_CLOEXEC")
 
 	// A real host listener, restricted to loopback.
 	// No external network traffic is involved.

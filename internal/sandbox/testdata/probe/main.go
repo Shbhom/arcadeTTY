@@ -54,6 +54,11 @@ func main() {
 
 	p := &probe{}
 
+	p.check(
+		"file descriptor isolation",
+		checkFileDescriptors(),
+	)
+
 	content, err := os.ReadFile(
 		"/workspace/context.json",
 	)
@@ -369,4 +374,70 @@ func checkWritable(path string) error {
 	}
 
 	return os.Remove(path)
+}
+
+func checkFileDescriptors() error {
+	// Standard input, output and error must remain
+	// connected to the game's pseudo-terminal.
+	for fd := 0; fd <= 2; fd++ {
+		if _, err := unix.IoctlGetTermios(
+			fd,
+			unix.TCGETS,
+		); err != nil {
+			return fmt.Errorf(
+				"descriptor %d is not a terminal: %w",
+				fd,
+				err,
+			)
+		}
+	}
+
+	dir, err := os.Open("/proc/self/fd")
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+
+	inspectionFD := int(dir.Fd())
+
+	entries, err := dir.ReadDir(-1)
+	if err != nil {
+		return err
+	}
+
+	for _, entry := range entries {
+		fd, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			return err
+		}
+
+		// Ignore the expected terminal descriptors
+		// and the descriptor used for this inspection.
+		if fd <= 2 || fd == inspectionFD {
+			continue
+		}
+
+		target, err := os.Readlink(
+			"/proc/self/fd/" + entry.Name(),
+		)
+		if err != nil {
+			return err
+		}
+
+		// Permit the Go runtime's internal polling
+		// descriptors.
+		switch target {
+		case "anon_inode:[eventpoll]",
+			"anon_inode:[eventfd]":
+			continue
+		}
+
+		return fmt.Errorf(
+			"unexpected open descriptor %d: %s",
+			fd,
+			target,
+		)
+	}
+
+	return nil
 }
