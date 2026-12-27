@@ -208,14 +208,6 @@ func (c *managedGameCommand) Run() (runErr error) {
 		return fmt.Errorf("validate game executable: %w", err)
 	}
 
-	// Create execution-owned workspace.
-	w, err := workspace.New()
-	if err != nil {
-		return err
-	}
-
-	log.Printf("workspace created: path=%s", w.Path())
-
 	if c.gameGate == nil {
 		return errors.New("game admission is not initialized")
 	}
@@ -234,6 +226,14 @@ func (c *managedGameCommand) Run() (runErr error) {
 		releaseGame()
 		releaseLifecycle()
 	}
+
+	// Create execution-owned workspace.
+	w, err := workspace.New()
+	if err != nil {
+		return err
+	}
+
+	log.Printf("workspace created: path=%s", w.Path())
 
 	var managedProcess *process.Process
 

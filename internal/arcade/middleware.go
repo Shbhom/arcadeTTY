@@ -45,22 +45,32 @@ func sessionAdmissionMiddleware(
 
 			ctx := sess.Context()
 
-			release, err := gate.TryAcquire(ctx)
+			waitCtx, cancel := context.WithTimeout(
+				ctx,
+				waitTimeout,
+			)
+			defer cancel()
 
-			if errors.Is(err, admission.ErrCapacityReached) {
-				if _, writeErr := fmt.Fprintln(
-					sess,
-					"ArcadeTTY is full. Waiting for a slot...",
-				); writeErr != nil {
-					return
+			ticket, err := gate.Request(waitCtx)
+
+			var release func()
+
+			if err == nil {
+				defer ticket.Cancel()
+
+				if position, queued := ticket.Position(); queued {
+					if _, writeErr := fmt.Fprintf(
+						sess,
+						"ArcadeTTY is full. Waiting for a slot (position #%d)...\r\n",
+						position,
+					); writeErr != nil {
+						return
+					}
 				}
 
-				waitCtx, cancel := context.WithTimeout(
-					ctx,
-					waitTimeout,
-				)
+				<-ticket.Ready()
 
-				release, err = gate.Acquire(waitCtx)
+				release, err = ticket.Claim()
 
 				cancel()
 			}
