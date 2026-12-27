@@ -67,13 +67,19 @@ func (m *Manager) Start(
 	}
 
 	p, err := startWithController(ctx, cfg, m.controller)
+
+	// A non-nil process represents resources that
+	// still require manager ownership, even when
+	// startup itself failed.
+	if p != nil {
+		m.processes[cfg.ID] = p
+
+		go m.watch(cfg.ID, p)
+	}
+
 	if err != nil {
 		return nil, err
 	}
-
-	m.processes[cfg.ID] = p
-
-	go m.watch(cfg.ID, p)
 
 	return p, nil
 }

@@ -426,54 +426,6 @@ func TestProcessResourceCancelledDuringAttachment(t *testing.T) {
 	}
 }
 
-func TestProcessResourceRollbackFailure(t *testing.T) {
-	attachErr := errors.New("attachment failed")
-	rollbackErr := errors.New("resource rollback failed")
-
-	group := &recordingResourceGroup{
-		attachErr: attachErr,
-		closeErr:  rollbackErr,
-	}
-
-	controller := &recordingResourceController{
-		group: group,
-	}
-
-	manager, err := NewManagerWithController(controller)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	p, err := manager.Start(
-		context.Background(),
-		Config{
-			ID:     "rollback-failure",
-			Binary: "/bin/sh",
-			Args:   []string{"-c", "exit 0"},
-		},
-	)
-
-	if p != nil {
-		t.Fatal("failed startup returned a process")
-	}
-
-	if !errors.Is(err, attachErr) {
-		t.Fatal("original startup error was lost")
-	}
-
-	if !errors.Is(err, rollbackErr) {
-		t.Fatal("rollback error was lost")
-	}
-
-	if group.closeCalls != 1 {
-		t.Fatal("rollback was not attempted")
-	}
-
-	if group.attachedCommand.Process != nil {
-		t.Fatal("command started despite attachment failure")
-	}
-}
-
 func TestProcessResourceKillAfterExit(t *testing.T) {
 	group := &recordingResourceGroup{}
 
@@ -1624,5 +1576,108 @@ func TestManagerResourceShutdownRetention(t *testing.T) {
 
 	if err := m.Shutdown(ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestProcessResourceRollbackFailure(t *testing.T) {
+	attachErr := errors.New("attachment failed")
+	rollbackErr := errors.New("resource rollback failed")
+
+	group := &recordingResourceGroup{
+		attachErr: attachErr,
+		closeErr:  rollbackErr,
+	}
+
+	controller := &recordingResourceController{
+		group: group,
+	}
+
+	p, err := startWithController(
+		context.Background(),
+		Config{
+			ID:     "rollback-failure",
+			Binary: "/bin/sh",
+			Args:   []string{"-c", "exit 0"},
+		},
+		controller,
+	)
+
+	if p == nil {
+		t.Fatal("failed rollback lost resource ownership")
+	}
+
+	t.Cleanup(func() {
+		group.closeErr = nil
+		_ = p.RetryCleanup()
+	})
+
+	if !errors.Is(err, attachErr) {
+		t.Fatal("original startup error was lost")
+	}
+
+	if !errors.Is(err, rollbackErr) {
+		t.Fatal("rollback error was lost")
+	}
+
+	if group.closeCalls != 1 {
+		t.Fatal("rollback was not attempted exactly once")
+	}
+
+	if group.attachedCommand != nil &&
+		group.attachedCommand.Process != nil {
+		t.Fatal("command started despite attachment failure")
+	}
+
+	info := p.Info()
+
+	if info.State != StateFailed {
+		t.Fatal("unexpected process state")
+	}
+
+	if info.CleanupState != CleanupFailed {
+		t.Fatal("cleanup failure was not recorded")
+	}
+
+	if info.PID != 0 {
+		t.Fatal("failed startup reported an OS process")
+	}
+
+	select {
+	case <-p.Done():
+	default:
+		t.Fatal("process completion was not published")
+	}
+
+	select {
+	case <-p.CleanupDone():
+	default:
+		t.Fatal("rollback completion was not published")
+	}
+
+	select {
+	case <-p.CleanupSucceeded():
+		t.Fatal("failed rollback reported success")
+	default:
+	}
+
+	// Simulate successful recovery.
+	group.closeErr = nil
+
+	if err := p.RetryCleanup(); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-p.CleanupSucceeded():
+	default:
+		t.Fatal("rollback recovery was not published")
+	}
+
+	if group.closeCalls != 2 {
+		t.Fatal("unexpected resource cleanup count")
+	}
+
+	if group.killCalls != 0 {
+		t.Fatal("unexpected separate termination operation")
 	}
 }

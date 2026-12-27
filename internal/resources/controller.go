@@ -18,6 +18,16 @@ var (
 
 // Controller creates isolated resource groups.
 type Controller interface {
+	// Create allocates a resource group.
+	//
+	// On success, it returns a non-nil Group and nil error.
+	//
+	// On failure, it returns nil if all allocated resources
+	// were successfully rolled back.
+	//
+	// If rollback fails, it returns a non-nil Group together
+	// with an error, transferring ownership of the remaining
+	// resources to the caller for cleanup.
 	Create(
 		ctx context.Context,
 		id string,

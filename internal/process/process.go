@@ -50,6 +50,11 @@ type Process struct {
 
 // Start starts a process using the development resource
 // controller. It is intended for development and testing.
+//
+// If startup and subsequent rollback both fail, Start
+// returns a non-nil Process together with the error.
+// The returned Process retains unresolved resources and
+// must be recovered through RetryCleanup.
 func Start(ctx context.Context, cfg Config) (*Process, error) {
 	return startWithController(
 		ctx,
@@ -94,55 +99,61 @@ func startWithController(
 		cfg.ID,
 		resources.DefaultGameLimits(),
 	)
-	if err != nil {
-		return nil, fmt.Errorf(
-			"create process resource group: %w",
-			err,
-		)
-	}
 
 	if group == nil {
+		if err != nil {
+			return nil, fmt.Errorf(
+				"create process resource group: %w",
+				err,
+			)
+		}
+
 		return nil, fmt.Errorf(
 			"resource controller returned a nil group",
 		)
 	}
 
-	// Configure atomic resource placement.
-	if err := group.Attach(cmd); err != nil {
-		return nil, errors.Join(
-			fmt.Errorf("attach process resource group: %w", err),
-			closeStartupResourceGroup(group),
-		)
-	}
-
-	if err := ctx.Err(); err != nil {
-		return nil, errors.Join(
-			err,
-			closeStartupResourceGroup(group),
-		)
-	}
-
+	// Establish ownership immediately after acquiring
+	// a resource group, before any further startup steps.
 	p := &Process{
-		cmd:           cmd,
-		resourceGroup: group,
-		gracePeriod:   cfg.GracePeriod,
-		done:          make(chan struct{}),
-		cleanupDone:   make(chan struct{}),
+		cmd:              cmd,
+		resourceGroup:    group,
+		gracePeriod:      cfg.GracePeriod,
+		done:             make(chan struct{}),
+		cleanupDone:      make(chan struct{}),
+		cleanupSucceeded: make(chan struct{}),
 		info: Info{
 			ID:           cfg.ID,
 			State:        StateStarting,
 			CleanupState: CleanupPending,
 			ExitCode:     -1,
 		},
-		cleanupSucceeded: make(chan struct{}),
+	}
+
+	// A controller may return a partially initialized
+	// group when its own rollback has failed.
+	if err != nil {
+		return p.rollbackStartup(fmt.Errorf(
+			"create process resource group: %w",
+			err,
+		))
+	}
+
+	// Configure atomic resource placement.
+	if err := group.Attach(cmd); err != nil {
+		return p.rollbackStartup(fmt.Errorf(
+			"attach process resource group: %w",
+			err,
+		))
+	}
+
+	if err := ctx.Err(); err != nil {
+		return p.rollbackStartup(err)
 	}
 
 	master, err := startPTY(cmd, cfg.Rows, cfg.Cols)
 	if err != nil {
-		return nil, errors.Join(
-			err,
-			closeStartupResourceGroup(group),
-		)
+		return p.rollbackStartup(err)
 	}
 
 	p.master = master
@@ -154,6 +165,46 @@ func startWithController(
 	go p.watchContext(ctx)
 
 	return p, nil
+}
+
+// rollbackStartup cleans up a failed startup before
+// an OS process has been successfully launched.
+//
+// If rollback fails, the returned Process retains
+// ownership of the unresolved resources.
+func (p *Process) rollbackStartup(
+	cause error,
+) (*Process, error) {
+	p.mu.Lock()
+
+	p.info.State = StateFailed
+	p.info.ExitCode = -1
+
+	p.result = Result{
+		ExitCode: -1,
+		Err:      cause,
+	}
+
+	// No OS process was successfully launched.
+	close(p.done)
+
+	p.mu.Unlock()
+
+	// There is no process PID to signal.
+	// Resource group termination is handled by Close.
+	p.stopOnce.Do(func() {})
+
+	if err := p.Close(); err != nil {
+		return p, errors.Join(
+			cause,
+			fmt.Errorf(
+				"rollback process resource group: %w",
+				err,
+			),
+		)
+	}
+
+	return nil, cause
 }
 
 // CleanupSucceeded returns a channel that closes only
