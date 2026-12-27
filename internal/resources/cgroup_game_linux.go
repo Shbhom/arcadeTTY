@@ -16,6 +16,22 @@ func createGameCgroup(
 	id string,
 	limits Limits,
 ) (string, error) {
+	return createGameCgroupWithLimits(
+		ctx,
+		gamesPath,
+		id,
+		limits,
+		applyGameLimits,
+	)
+}
+
+func createGameCgroupWithLimits(
+	ctx context.Context,
+	gamesPath string,
+	id string,
+	limits Limits,
+	applyLimits func(string, Limits) error,
+) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -41,8 +57,11 @@ func createGameCgroup(
 	}
 
 	rollback := func(cause error) (string, error) {
-		if err := os.Remove(groupPath); err != nil {
-			return "", errors.Join(
+		if err := os.Remove(groupPath); err != nil &&
+			!errors.Is(err, os.ErrNotExist) {
+			// Rollback failed. Preserve the path so
+			// ownership can be transferred to the caller.
+			return groupPath, errors.Join(
 				cause,
 				fmt.Errorf(
 					"rollback game cgroup %s: %w",
@@ -55,7 +74,7 @@ func createGameCgroup(
 		return "", cause
 	}
 
-	if err := applyGameLimits(groupPath, limits); err != nil {
+	if err := applyLimits(groupPath, limits); err != nil {
 		return rollback(err)
 	}
 

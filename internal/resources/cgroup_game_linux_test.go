@@ -145,3 +145,43 @@ func TestCreateGameCgroupRollback(t *testing.T) {
 		t.Fatal("failed cgroup creation was not rolled back")
 	}
 }
+
+func TestCreateGameCgroupRollbackRetainsPath(t *testing.T) {
+	root := t.TempDir()
+
+	expectedErr := errors.New("resource configuration failed")
+
+	applyLimits := func(path string, limits Limits) error {
+		// Make the directory non-empty so os.Remove
+		// cannot roll back its creation.
+		if err := os.WriteFile(
+			filepath.Join(path, "test-marker"),
+			[]byte("test"),
+			0600,
+		); err != nil {
+			return err
+		}
+
+		return expectedErr
+	}
+
+	path, err := createGameCgroupWithLimits(
+		context.Background(),
+		root,
+		"test-game",
+		DefaultGameLimits(),
+		applyLimits,
+	)
+
+	if !errors.Is(err, expectedErr) {
+		t.Fatalf("configuration error was lost: %v", err)
+	}
+
+	if path != filepath.Join(root, "test-game") {
+		t.Fatalf("resource ownership path was lost: %q", path)
+	}
+
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("expected retained directory: %v", err)
+	}
+}
