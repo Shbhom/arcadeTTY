@@ -4,10 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	dbstore "github.com/shubhom/arcadeTTY/internal/store"
 	"regexp"
 	"strings"
 	"time"
+
+	dbstore "github.com/shubhom/arcadeTTY/internal/store"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -269,13 +270,15 @@ type menuItem struct {
 
 type menuModel struct {
 	windowSized
-	store     *dbstore.Store
-	launch    GameLauncher
-	user      *dbstore.User
-	items     []menuItem
-	cursor    int
-	gameCount int
-	notice    string
+	pendingGame *GameRequest
+	gameRunning bool
+	store       *dbstore.Store
+	launch      GameLauncher
+	user        *dbstore.User
+	items       []menuItem
+	cursor      int
+	gameCount   int
+	notice      string
 }
 
 func newMenuModel(store *dbstore.Store, user *dbstore.User, launch GameLauncher, ws ...windowSized) *menuModel {
@@ -334,6 +337,8 @@ func (m *menuModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case GameFinishedMsg:
+		m.gameRunning = false
+
 		if msg.Err != nil {
 			m.notice = "Game exited: " + msg.Err.Error()
 			return m, requestWindowSizeCmd()
@@ -362,11 +367,32 @@ func (m *menuModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyPressMsg:
 		return m.handleKey(msg)
+
+	case gameQueueReadyMsg:
+		return m, m.acceptGameRequest(msg.request)
+
+	case gameQueueTickMsg:
+		if m.pendingGame != msg.request {
+			return m, nil
+		}
+
+		return m, tickGameQueue(msg.request)
 	}
 	return m, nil
 }
 
 func (m *menuModel) handleKey(key tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	if m.pendingGame != nil {
+		return m, m.handleGameQueueKey(key.String())
+	}
+
+	if m.gameRunning {
+		if key.String() == "ctrl+c" {
+			return m, tea.Quit
+		}
+
+		return m, nil
+	}
 	switch key.String() {
 	case "ctrl+c", "q":
 		return m, tea.Quit
@@ -385,7 +411,7 @@ func (m *menuModel) handleKey(key tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		item := m.items[m.cursor]
 		switch item.kind {
 		case itemGame:
-			return m, m.launch(*m.user, item.slug, item.label)
+			return m, m.beginGameQueue(item.slug, item.label)
 
 		case itemScores:
 			return newScoresModel(m.store, m.user, m.launch, m.windowSized), nil
@@ -401,6 +427,9 @@ func (m *menuModel) handleKey(key tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *menuModel) View() tea.View {
+	if m.pendingGame != nil {
+		return m.gameQueueView()
+	}
 	var b strings.Builder
 
 	header := lipgloss.JoinHorizontal(

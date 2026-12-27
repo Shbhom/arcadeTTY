@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"time"
 
 	"github.com/shubhom/arcadeTTY/internal/admission"
 	dbstore "github.com/shubhom/arcadeTTY/internal/store"
@@ -103,9 +104,11 @@ type managedGameCommand struct {
 
 	score int
 
-	stdin    io.Reader
-	stdout   io.Writer
-	gameGate *admission.Gate
+	stdin      io.Reader
+	stdout     io.Writer
+	sessionCtx context.Context
+	gameTicket *admission.Ticket
+	cancelWait context.CancelFunc
 }
 
 func (c *managedGameCommand) SetStdin(r io.Reader) {
@@ -155,6 +158,13 @@ func finalizeGame(
 }
 
 func (c *managedGameCommand) Run() (runErr error) {
+	if c.gameTicket == nil || c.cancelWait == nil ||
+		c.sessionCtx == nil {
+		return errors.New("game admission is not initialized")
+	}
+
+	defer c.cancelWait()
+	defer c.gameTicket.Cancel()
 	release, err := appLifecycle.Acquire()
 	if err != nil {
 		return err
@@ -167,7 +177,7 @@ func (c *managedGameCommand) Run() (runErr error) {
 		}
 	}()
 
-	ctx, cancel := context.WithCancel(c.sess.Context())
+	ctx, cancel := context.WithCancel(c.sessionCtx)
 	defer cancel()
 
 	stopShutdownWatcher := context.AfterFunc(
@@ -208,14 +218,14 @@ func (c *managedGameCommand) Run() (runErr error) {
 		return fmt.Errorf("validate game executable: %w", err)
 	}
 
-	if c.gameGate == nil {
-		return errors.New("game admission is not initialized")
-	}
-
-	releaseGame, err := c.gameGate.TryAcquire(ctx)
+	releaseGame, err := c.gameTicket.Claim()
 	if err != nil {
 		return err
 	}
+
+	// Execution now owns the game slot.
+	// The queue deadline must no longer affect execution.
+	c.cancelWait()
 
 	// Combine capacity ownership with the existing game
 	// lifecycle ownership. Both must remain reserved until
@@ -373,46 +383,77 @@ func (c *managedGameCommand) Run() (runErr error) {
 }
 
 func launchGame(
+	ctx context.Context,
 	sess ssh.Session,
 	store *dbstore.Store,
 	user dbstore.User,
 	slug, gameName string,
 	gameGate *admission.Gate,
-) tea.Cmd {
+	waitTimeout time.Duration,
+) (*tui.GameRequest, error) {
 	if appLifecycle.IsShuttingDown() {
-		return func() tea.Msg {
-			return tui.GameFinishedMsg{
-				Err:      lifecycle.ErrShuttingDown,
-				GameSlug: slug,
-			}
-		}
+		return nil, lifecycle.ErrShuttingDown
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	if gameGate == nil {
+		return nil, errors.New(
+			"game admission is not initialized",
+		)
 	}
 
 	if _, err := resolveGameBinary(slug); err != nil {
-		return func() tea.Msg {
-			return tui.GameFinishedMsg{
-				Err:      err,
-				GameSlug: slug,
-			}
-		}
+		return nil, err
 	}
+
+	waitCtx, cancelWait := context.WithTimeout(
+		ctx,
+		waitTimeout,
+	)
+
+	ticket, err := gameGate.Request(waitCtx)
+	if err != nil {
+		cancelWait()
+
+		return nil, err
+	}
+
+	deadline, _ := waitCtx.Deadline()
 
 	cmd := &managedGameCommand{
-		sess:     sess,
-		gameSlug: slug,
-		gameName: gameName,
-		store:    store,
-		user:     user,
-		gameGate: gameGate,
+		sess:       sess,
+		sessionCtx: ctx,
+		gameSlug:   slug,
+		gameName:   gameName,
+		store:      store,
+		user:       user,
+		gameTicket: ticket,
+		cancelWait: cancelWait,
 	}
 
-	return tea.Exec(cmd, func(err error) tea.Msg {
+	command := tea.Exec(cmd, func(err error) tea.Msg {
+		// Also handles terminal handoff failures that
+		// prevent managedGameCommand.Run from executing.
+		ticket.Cancel()
+		cancelWait()
+
 		return tui.GameFinishedMsg{
 			Err:      err,
 			GameSlug: slug,
 			Score:    cmd.score,
 		}
 	})
+
+	return tui.NewGameRequest(
+		ticket,
+		gameName,
+		deadline,
+		command,
+		cancelWait,
+	), nil
 }
 
 func closeGameWorkspace(w *workspace.Workspace) error {

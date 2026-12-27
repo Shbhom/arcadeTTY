@@ -267,20 +267,25 @@ func publicKeyAuth(ctx ssh.Context, key ssh.PublicKey) bool {
 func teaHandler(
 	store *dbstore.Store,
 	admissions *admissionState,
-) bubbletea.Handler {
-	return func(sess ssh.Session) (tea.Model, []tea.ProgramOption) {
+) managedTeaHandler {
+	return func(
+		ctx context.Context,
+		sess ssh.Session,
+	) (tea.Model, []tea.ProgramOption) {
 
 		launch := func(
 			user dbstore.User,
 			slug, gameName string,
-		) tea.Cmd {
+		) (*tui.GameRequest, error) {
 			return launchGame(
+				ctx,
 				sess,
 				store,
 				user,
 				slug,
 				gameName,
 				admissions.games,
+				admissions.waitTimeout,
 			)
 		}
 		// Temporary debug logging for native PTY verification.

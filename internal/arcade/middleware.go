@@ -10,10 +10,14 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/ssh"
 	"charm.land/wish/v2"
-	"charm.land/wish/v2/bubbletea"
 	"github.com/creack/pty"
 	"github.com/shubhom/arcadeTTY/internal/admission"
 )
+
+type managedTeaHandler func(
+	ctx context.Context,
+	sess ssh.Session,
+) (tea.Model, []tea.ProgramOption)
 
 func sessionAdmissionMiddleware(
 	gate *admission.Gate,
@@ -120,7 +124,7 @@ func sessionAdmissionMiddleware(
 	}
 }
 
-func managedTeaMiddleware(handler bubbletea.Handler) wish.Middleware {
+func managedTeaMiddleware(handler managedTeaHandler) wish.Middleware {
 	return func(next ssh.Handler) ssh.Handler {
 		return func(sess ssh.Session) {
 			sessionPTY, _, accepted := sess.Pty()
@@ -143,7 +147,7 @@ func managedTeaMiddleware(handler bubbletea.Handler) wish.Middleware {
 				return
 			}
 
-			model, opts := handler(sess)
+			model, opts := handler(ctx, sess)
 			if model == nil {
 				next(sess)
 				return

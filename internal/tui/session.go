@@ -6,11 +6,12 @@ import (
 )
 
 // GameLauncher prepares a game execution command.
+// GameLauncher creates a game admission request.
 type GameLauncher func(
 	user dbstore.User,
 	slug string,
 	gameName string,
-) tea.Cmd
+) (*GameRequest, error)
 
 // GameFinishedMsg reports the result of a game execution.
 type GameFinishedMsg struct {
