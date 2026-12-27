@@ -1,0 +1,302 @@
+package arcade
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+
+	tea "charm.land/bubbletea/v2"
+	"charm.land/ssh"
+	"charm.land/wish/v2"
+	"charm.land/wish/v2/activeterm"
+	"charm.land/wish/v2/bubbletea"
+	"charm.land/wish/v2/logging"
+	"github.com/shubhom/arcadeTTY/internal/lifecycle"
+	"github.com/shubhom/arcadeTTY/internal/process"
+	"github.com/shubhom/arcadeTTY/internal/resources"
+	"github.com/shubhom/arcadeTTY/internal/sandbox"
+	"github.com/shubhom/arcadeTTY/internal/workspace"
+	gossh "golang.org/x/crypto/ssh"
+)
+
+const (
+	fingerprintKey   = "arcade-pubkey-fingerprint"
+	authorizedKeyKey = "arcade-pubkey-authorized"
+)
+
+var (
+	gameProcessManager  *process.Manager
+	gameSandboxLauncher sandbox.Launcher
+
+	appLifecycle     = lifecycle.New()
+	sessionLifecycle = lifecycle.New()
+)
+
+func Run() error {
+	return run()
+}
+
+func run() error {
+	addr := env("ARCADE_ADDR", ":22")
+	dbPath := env("ARCADE_DB", "arcade.db")
+	hostKeyPath := env(
+		"ARCADE_HOST_KEY",
+		".ssh/arcade_ed25519",
+	)
+	launcher, err := newGameSandboxLauncher(
+		sandbox.NewLauncher,
+	)
+	if err != nil {
+		return err
+	}
+
+	if err := workspace.ValidateStorage(); err != nil {
+		return fmt.Errorf(
+			"initialize workspace storage: %w",
+			err,
+		)
+	}
+
+	if err := os.MkdirAll(
+		filepath.Dir(hostKeyPath),
+		0o700,
+	); err != nil {
+		return fmt.Errorf("host key directory: %w", err)
+	}
+
+	store, err := OpenStore(dbPath)
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
+	}
+	defer store.Close()
+
+	manager, err := newGameProcessManager(
+		resources.NewController,
+	)
+	if err != nil {
+		return err
+	}
+
+	gameProcessManager = manager
+	gameSandboxLauncher = launcher
+
+	mode := env("ARCADE_ENV", "development")
+
+	log.Printf("[resources] environment=%s", mode)
+
+	if mode == "development" {
+		log.Println(
+			"[resources] WARNING: OS resource limits are disabled",
+		)
+	}
+
+	log.Println("[resources] automatic cleanup recovery enabled")
+
+	log.Printf("[sandbox] environment=%s", mode)
+
+	if mode == "development" {
+		log.Println(
+			"[sandbox] WARNING: game sandboxing is disabled",
+		)
+	} else {
+		log.Println(
+			"[sandbox] Bubblewrap launcher initialized",
+		)
+	}
+
+	if mode == "production" {
+		log.Printf(
+			"[workspace] bounded storage initialized: %s",
+			workspace.ProductionRoot,
+		)
+	} else {
+		log.Println(
+			"[workspace] development temporary storage enabled",
+		)
+	}
+
+	server, err := wish.NewServer(
+		wish.WithAddress(addr),
+		wish.WithHostKeyPath(hostKeyPath),
+		wish.WithPublicKeyAuth(publicKeyAuth),
+		ssh.AllocatePty(),
+		wish.WithMiddleware(
+			managedTeaMiddleware(teaHandler(store)),
+			sessionAdmissionMiddleware(),
+			activeterm.Middleware(),
+			logging.Middleware(),
+		),
+	)
+	if err != nil {
+		return fmt.Errorf("create SSH server: %w", err)
+	}
+
+	signalCtx, stopSignals := signal.NotifyContext(
+		context.Background(),
+		os.Interrupt,
+		syscall.SIGTERM,
+	)
+	defer stopSignals()
+
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("create SSH listener: %w", err)
+	}
+	defer listener.Close()
+
+	serveDone := make(chan error, 1)
+
+	log.Printf(
+		"[server] starting SSH server on %s",
+		listener.Addr(),
+	)
+
+	go func() {
+		serveDone <- server.Serve(listener)
+	}()
+
+	var serveErr error
+	var listenerErr error
+	var serveFinished bool
+
+	select {
+	case <-signalCtx.Done():
+		log.Println("[server] shutdown signal received")
+		stopSignals()
+
+	case err := <-serveDone:
+		serveFinished = true
+
+		if err != nil &&
+			!errors.Is(err, ssh.ErrServerClosed) {
+			serveErr = fmt.Errorf("SSH listener: %w", err)
+		}
+	}
+
+	// Prevent new admissions before closing the listener.
+	sessionLifecycle.CloseAdmission()
+	appLifecycle.CloseAdmission()
+
+	if err := listener.Close(); err != nil &&
+		!errors.Is(err, net.ErrClosed) {
+		listenerErr = fmt.Errorf("close SSH listener: %w", err)
+	}
+
+	// Ensure the serving goroutine has returned before
+	// initiating SSH server shutdown.
+	if !serveFinished {
+		err := <-serveDone
+
+		if err != nil &&
+			!errors.Is(err, ssh.ErrServerClosed) &&
+			!errors.Is(err, net.ErrClosed) {
+			serveErr = fmt.Errorf("SSH listener: %w", err)
+		}
+	}
+
+	shutdownErr := shutdownServer(server)
+
+	return errors.Join(
+		serveErr,
+		listenerErr,
+		shutdownErr,
+	)
+}
+
+func env(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
+
+// publicKeyAuth accepts any valid SSH public key.
+//
+// This is intentionally open registration. If you later want invite-only
+// access, check the fingerprint against SQLite here and return false for
+// unknown keys. That would disable self-registration.
+func publicKeyAuth(ctx ssh.Context, key ssh.PublicKey) bool {
+	if key == nil {
+		return false
+	}
+
+	ctx.SetValue(fingerprintKey, gossh.FingerprintSHA256(key))
+	ctx.SetValue(
+		authorizedKeyKey,
+		strings.TrimSpace(string(gossh.MarshalAuthorizedKey(key))),
+	)
+	return true
+}
+
+func teaHandler(store *Store) bubbletea.Handler {
+	return func(sess ssh.Session) (tea.Model, []tea.ProgramOption) {
+		// Temporary debug logging for native PTY verification.
+		terminal, _, accepted := sess.Pty()
+
+		fmt.Printf(
+			"[PTY] accepted=%t emulated=%t term=%s size=%dx%d\n",
+			accepted,
+			sess.EmulatedPty(),
+			terminal.Term,
+			terminal.Window.Width,
+			terminal.Window.Height,
+		)
+
+		fingerprint, _ := sess.Context().Value(fingerprintKey).(string)
+		authorizedKey, _ := sess.Context().Value(authorizedKeyKey).(string)
+
+		// Fallback if context values are missing.
+		if pk := sess.PublicKey(); pk != nil {
+			if fingerprint == "" {
+				fingerprint = gossh.FingerprintSHA256(pk)
+			}
+			if authorizedKey == "" {
+				authorizedKey = strings.TrimSpace(
+					string(gossh.MarshalAuthorizedKey(pk)),
+				)
+			}
+		}
+
+		if fingerprint == "" || authorizedKey == "" {
+			return errorModel{msg: "Could not identify SSH public key."},
+				bubbletea.MakeOptions(sess)
+		}
+
+		user, err := store.UserByFingerprint(sess.Context(), fingerprint)
+		if err != nil {
+			return errorModel{msg: "Database error: " + err.Error()},
+				bubbletea.MakeOptions(sess)
+		}
+
+		if user == nil {
+			return newOnboardingModel(store, fingerprint, authorizedKey, sess),
+				bubbletea.MakeOptions(sess)
+		}
+
+		return newMenuModel(store, user, sess),
+			bubbletea.MakeOptions(sess)
+	}
+}
+
+func newGameProcessManager(
+	newController func() (resources.Controller, error),
+) (*process.Manager, error) {
+	controller, err := newController()
+	if err != nil {
+		return nil, fmt.Errorf(
+			"initialize game resources: %w",
+			err,
+		)
+	}
+
+	return process.NewManagerWithAutomaticRecovery(
+		controller,
+	)
+}

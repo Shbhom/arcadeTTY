@@ -1,4 +1,4 @@
-package main
+package arcade
 
 import (
 	"github.com/shubhom/arcadeTTY/internal/sandbox"
