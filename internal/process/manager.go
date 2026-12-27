@@ -4,38 +4,66 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
+	"time"
 
 	"github.com/shubhom/arcadeTTY/internal/resources"
 )
 
 var (
-	ErrProcessExists   = errors.New("process already exists")
-	ErrProcessNotFound = errors.New("process not found")
-	ErrManagerClosed   = errors.New("process manager is closed")
+	ErrProcessExists     = errors.New("process already exists")
+	ErrProcessNotFound   = errors.New("process not found")
+	ErrManagerClosed     = errors.New("process manager is closed")
+	ErrCleanupUnresolved = errors.New(
+		"unresolved process cleanup blocks game admission",
+	)
 )
 
 type Manager struct {
 	mu sync.RWMutex
 
-	processes  map[string]*Process
-	closed     bool
-	controller resources.Controller
+	processes       map[string]*Process
+	closed          bool
+	controller      resources.Controller
+	retryDelays     []time.Duration
+	shutdownStarted chan struct{}
 }
 
 // NewManager creates a manager for development and testing.
 // It does not enforce operating-system resource limits.
 func NewManager() *Manager {
 	return &Manager{
-		processes:  make(map[string]*Process),
-		controller: resources.NewDevelopmentController(),
+		processes:       make(map[string]*Process),
+		controller:      resources.NewDevelopmentController(),
+		shutdownStarted: make(chan struct{}),
 	}
 }
 
-// NewManagerWithController creates a manager with an
-// explicitly configured resource controller.
 func NewManagerWithController(
 	controller resources.Controller,
+) (*Manager, error) {
+	return newManagerWithRecovery(controller, nil)
+}
+
+// NewManagerWithAutomaticRecovery creates a manager with
+// bounded automatic retries for failed resource cleanup.
+func NewManagerWithAutomaticRecovery(
+	controller resources.Controller,
+) (*Manager, error) {
+	return newManagerWithRecovery(
+		controller,
+		[]time.Duration{
+			time.Second,
+			2 * time.Second,
+			4 * time.Second,
+		},
+	)
+}
+
+func newManagerWithRecovery(
+	controller resources.Controller,
+	retryDelays []time.Duration,
 ) (*Manager, error) {
 	if controller == nil {
 		return nil, fmt.Errorf(
@@ -43,10 +71,93 @@ func NewManagerWithController(
 		)
 	}
 
+	for _, delay := range retryDelays {
+		if delay <= 0 {
+			return nil, fmt.Errorf(
+				"cleanup retry delay must be positive",
+			)
+		}
+	}
+
 	return &Manager{
-		processes:  make(map[string]*Process),
-		controller: controller,
+		processes:       make(map[string]*Process),
+		controller:      controller,
+		retryDelays:     append([]time.Duration(nil), retryDelays...),
+		shutdownStarted: make(chan struct{}),
 	}, nil
+}
+
+func (m *Manager) retryFailedCleanup(
+	id string,
+	p *Process,
+) {
+	if len(m.retryDelays) == 0 {
+		return
+	}
+
+	for attempt, delay := range m.retryDelays {
+		select {
+		case <-p.CleanupSucceeded():
+			return
+		case <-m.shutdownStarted:
+			return
+		default:
+		}
+
+		timer := time.NewTimer(delay)
+
+		select {
+		case <-p.CleanupSucceeded():
+			timer.Stop()
+			return
+
+		case <-m.shutdownStarted:
+			timer.Stop()
+			return
+
+		case <-timer.C:
+		}
+
+		// Check again before starting an attempt.
+		select {
+		case <-p.CleanupSucceeded():
+			return
+		case <-m.shutdownStarted:
+			return
+		default:
+		}
+
+		err := p.RetryCleanup()
+
+		if err == nil {
+			slog.Info(
+				"automatic process cleanup succeeded",
+				"process_id", id,
+				"attempt", attempt+1,
+			)
+
+			return
+		}
+
+		slog.Warn(
+			"automatic process cleanup failed",
+			"process_id", id,
+			"attempt", attempt+1,
+			"error", err,
+		)
+	}
+
+	select {
+	case <-p.CleanupSucceeded():
+		return
+	default:
+	}
+
+	slog.Error(
+		"automatic cleanup retries exhausted",
+		"process_id", id,
+		"attempts", len(m.retryDelays),
+	)
 }
 
 func (m *Manager) Start(
@@ -64,6 +175,10 @@ func (m *Manager) Start(
 		return nil, fmt.Errorf(
 			"%w: %s", ErrProcessExists, cfg.ID,
 		)
+	}
+
+	if m.hasUnresolvedCleanupLocked() {
+		return nil, ErrCleanupUnresolved
 	}
 
 	p, err := startWithController(ctx, cfg, m.controller)
@@ -85,8 +200,11 @@ func (m *Manager) Start(
 }
 
 func (m *Manager) watch(id string, p *Process) {
-	<-p.Done()
 	<-p.CleanupDone()
+
+	m.retryFailedCleanup(id, p)
+
+	<-p.Done()
 	<-p.CleanupSucceeded()
 
 	m.deregister(id, p)
@@ -177,7 +295,10 @@ func (m *Manager) RetryCleanup(id string) error {
 func (m *Manager) Shutdown(ctx context.Context) error {
 	m.mu.Lock()
 
-	m.closed = true
+	if !m.closed {
+		m.closed = true
+		close(m.shutdownStarted)
+	}
 
 	processes := make([]*Process, 0, len(m.processes))
 
@@ -225,4 +346,30 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 	}
 
 	return shutdownErr
+}
+
+// hasUnresolvedCleanupLocked reports whether an initial
+// cleanup attempt has failed and remains unresolved.
+//
+// The caller must hold the manager lock.
+func (m *Manager) hasUnresolvedCleanupLocked() bool {
+	for _, p := range m.processes {
+		select {
+		case <-p.CleanupSucceeded():
+			continue
+		default:
+		}
+
+		select {
+		case <-p.CleanupDone():
+			return true
+		default:
+		}
+
+		if p.Info().CleanupState == CleanupFailed {
+			return true
+		}
+	}
+
+	return false
 }
