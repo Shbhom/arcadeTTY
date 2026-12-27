@@ -1,4 +1,4 @@
-package arcade
+package tui
 
 import (
 	"strings"

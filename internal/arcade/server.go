@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	dbstore "github.com/shubhom/arcadeTTY/internal/store"
 	"log"
 	"net"
 	"os"
@@ -12,6 +11,9 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	dbstore "github.com/shubhom/arcadeTTY/internal/store"
+	"github.com/shubhom/arcadeTTY/internal/tui"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/ssh"
@@ -238,6 +240,19 @@ func publicKeyAuth(ctx ssh.Context, key ssh.PublicKey) bool {
 
 func teaHandler(store *dbstore.Store) bubbletea.Handler {
 	return func(sess ssh.Session) (tea.Model, []tea.ProgramOption) {
+
+		launch := func(
+			user dbstore.User,
+			slug, gameName string,
+		) tea.Cmd {
+			return launchGame(
+				sess,
+				store,
+				user,
+				slug,
+				gameName,
+			)
+		}
 		// Temporary debug logging for native PTY verification.
 		terminal, _, accepted := sess.Pty()
 
@@ -266,22 +281,26 @@ func teaHandler(store *dbstore.Store) bubbletea.Handler {
 		}
 
 		if fingerprint == "" || authorizedKey == "" {
-			return errorModel{msg: "Could not identify SSH public key."},
+			return tui.NewError("Could not identify SSH public key."),
 				bubbletea.MakeOptions(sess)
 		}
 
 		user, err := store.UserByFingerprint(sess.Context(), fingerprint)
 		if err != nil {
-			return errorModel{msg: "Database error: " + err.Error()},
+			return tui.NewError("Database error: " + err.Error()),
 				bubbletea.MakeOptions(sess)
 		}
 
 		if user == nil {
-			return newOnboardingModel(store, fingerprint, authorizedKey, sess),
-				bubbletea.MakeOptions(sess)
+			return tui.NewOnboarding(
+				store,
+				fingerprint,
+				authorizedKey,
+				launch,
+			), bubbletea.MakeOptions(sess)
 		}
 
-		return newMenuModel(store, user, sess),
+		return tui.NewMenu(store, user, launch),
 			bubbletea.MakeOptions(sess)
 	}
 }

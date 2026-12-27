@@ -5,10 +5,11 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	dbstore "github.com/shubhom/arcadeTTY/internal/store"
 	"io"
 	"log"
 	"os"
+
+	dbstore "github.com/shubhom/arcadeTTY/internal/store"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/ssh"
@@ -16,6 +17,7 @@ import (
 	"github.com/shubhom/arcadeTTY/internal/lifecycle"
 	"github.com/shubhom/arcadeTTY/internal/process"
 	"github.com/shubhom/arcadeTTY/internal/terminal"
+	"github.com/shubhom/arcadeTTY/internal/tui"
 	"github.com/shubhom/arcadeTTY/internal/workspace"
 )
 
@@ -349,40 +351,43 @@ func (c *managedGameCommand) Run() (runErr error) {
 	return nil
 }
 
-func (m *menuModel) launchGame(
+func launchGame(
+	sess ssh.Session,
+	store *dbstore.Store,
+	user dbstore.User,
 	slug, gameName string,
 ) tea.Cmd {
 	if appLifecycle.IsShuttingDown() {
 		return func() tea.Msg {
-			return gameFinishedMsg{
-				err:      lifecycle.ErrShuttingDown,
-				gameSlug: slug,
+			return tui.GameFinishedMsg{
+				Err:      lifecycle.ErrShuttingDown,
+				GameSlug: slug,
 			}
 		}
 	}
 
 	if _, err := resolveGameBinary(slug); err != nil {
 		return func() tea.Msg {
-			return gameFinishedMsg{
-				err:      err,
-				gameSlug: slug,
+			return tui.GameFinishedMsg{
+				Err:      err,
+				GameSlug: slug,
 			}
 		}
 	}
 
 	cmd := &managedGameCommand{
-		sess:     m.session,
+		sess:     sess,
 		gameSlug: slug,
 		gameName: gameName,
-		store:    m.store,
-		user:     *m.user,
+		store:    store,
+		user:     user,
 	}
 
 	return tea.Exec(cmd, func(err error) tea.Msg {
-		return gameFinishedMsg{
-			err:      err,
-			gameSlug: slug,
-			score:    cmd.score,
+		return tui.GameFinishedMsg{
+			Err:      err,
+			GameSlug: slug,
+			Score:    cmd.score,
 		}
 	})
 }
