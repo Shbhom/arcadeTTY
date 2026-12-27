@@ -160,7 +160,7 @@ func (m *Manager) retryFailedCleanup(
 	)
 }
 
-func (m *Manager) Start(
+func (m *Manager) StartTracked(
 	ctx context.Context,
 	cfg Config,
 ) (*Process, error) {
@@ -192,6 +192,14 @@ func (m *Manager) Start(
 		go m.watch(cfg.ID, p)
 	}
 
+	return p, err
+}
+
+func (m *Manager) Start(
+	ctx context.Context,
+	cfg Config,
+) (*Process, error) {
+	p, err := m.StartTracked(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}

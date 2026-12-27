@@ -236,3 +236,60 @@ func TestManagerStartupRollback(t *testing.T) {
 		})
 	}
 }
+
+func TestManagerStartTrackedRetainedOwnership(t *testing.T) {
+	attachErr := errors.New("attachment failed")
+	rollbackErr := errors.New("rollback failed")
+
+	group := &recordingResourceGroup{
+		attachErr: attachErr,
+		closeErr:  rollbackErr,
+	}
+
+	m, err := NewManagerWithController(
+		&recordingResourceController{
+			group: group,
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p, err := m.StartTracked(
+		context.Background(),
+		Config{
+			ID:     "tracked-startup",
+			Binary: "/bin/sh",
+		},
+	)
+
+	if p == nil {
+		t.Fatal("retained startup ownership was lost")
+	}
+
+	t.Cleanup(func() {
+		group.closeErr = nil
+		_ = p.RetryCleanup()
+	})
+
+	if !errors.Is(err, attachErr) ||
+		!errors.Is(err, rollbackErr) {
+		t.Fatalf("startup errors were lost: %v", err)
+	}
+
+	registered, exists := m.Get("tracked-startup")
+
+	if !exists || registered != p {
+		t.Fatal("returned process is not the registered owner")
+	}
+
+	group.closeErr = nil
+
+	if err := m.RetryCleanup("tracked-startup"); err != nil {
+		t.Fatal(err)
+	}
+
+	if m.Count() != 0 {
+		t.Fatal("recovered startup remains registered")
+	}
+}

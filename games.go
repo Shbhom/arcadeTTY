@@ -155,7 +155,13 @@ func (c *managedGameCommand) Run() (runErr error) {
 	if err != nil {
 		return err
 	}
-	defer release()
+	releaseTransferred := false
+
+	defer func() {
+		if !releaseTransferred {
+			release()
+		}
+	}()
 
 	ctx, cancel := context.WithCancel(c.sess.Context())
 	defer cancel()
@@ -206,20 +212,26 @@ func (c *managedGameCommand) Run() (runErr error) {
 
 	log.Printf("workspace created: path=%s", w.Path())
 
+	var managedProcess *process.Process
+
 	defer func() {
-		if err := w.Close(); err != nil {
-			runErr = errors.Join(runErr, err)
+		var cleanupSucceeded <-chan struct{}
 
-			log.Printf(
-				"workspace cleanup failed: path=%s error=%v",
-				w.Path(),
-				err,
-			)
-
-			return
+		if managedProcess != nil {
+			cleanupSucceeded = managedProcess.CleanupSucceeded()
 		}
 
-		log.Printf("workspace cleaned up: path=%s", w.Path())
+		transferred, err := finishGameWorkspace(
+			w,
+			cleanupSucceeded,
+			release,
+		)
+
+		releaseTransferred = transferred
+
+		if err != nil {
+			runErr = errors.Join(runErr, err)
+		}
 	}()
 
 	// Prepare game context.
@@ -253,7 +265,7 @@ func (c *managedGameCommand) Run() (runErr error) {
 
 	id := rand.Text()
 
-	p, err := gameProcessManager.Start(
+	p, err := gameProcessManager.StartTracked(
 		ctx,
 		process.Config{
 			ID:          id,
@@ -265,6 +277,8 @@ func (c *managedGameCommand) Run() (runErr error) {
 			WorkingDir:  w.Path(),
 		},
 	)
+
+	managedProcess = p
 	if err != nil {
 		return fmt.Errorf("start game: %w", err)
 	}
@@ -367,4 +381,59 @@ func (m *menuModel) launchGame(
 			score:    cmd.score,
 		}
 	})
+}
+
+func closeGameWorkspace(w *workspace.Workspace) error {
+	if err := w.Close(); err != nil {
+		log.Printf(
+			"workspace cleanup failed: path=%s error=%v",
+			w.Path(),
+			err,
+		)
+
+		return err
+	}
+
+	log.Printf(
+		"workspace cleaned up: path=%s",
+		w.Path(),
+	)
+
+	return nil
+}
+
+// finishGameWorkspace removes a workspace only when
+// process cleanup has succeeded.
+//
+// A true return value transfers lifecycle release
+// responsibility to the deferred cleanup worker.
+func finishGameWorkspace(
+	w *workspace.Workspace,
+	cleanupSucceeded <-chan struct{},
+	release func(),
+) (bool, error) {
+	if cleanupSucceeded == nil {
+		return false, closeGameWorkspace(w)
+	}
+
+	select {
+	case <-cleanupSucceeded:
+		return false, closeGameWorkspace(w)
+
+	default:
+		log.Printf(
+			"workspace retained pending process cleanup: path=%s",
+			w.Path(),
+		)
+
+		go func() {
+			defer release()
+
+			<-cleanupSucceeded
+
+			_ = closeGameWorkspace(w)
+		}()
+
+		return true, nil
+	}
 }
