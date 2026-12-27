@@ -22,6 +22,7 @@ import (
 	"github.com/shubhom/arcadeTTY/internal/process"
 	"github.com/shubhom/arcadeTTY/internal/resources"
 	"github.com/shubhom/arcadeTTY/internal/sandbox"
+	"github.com/shubhom/arcadeTTY/internal/workspace"
 	gossh "golang.org/x/crypto/ssh"
 )
 
@@ -57,6 +58,13 @@ func run() error {
 	)
 	if err != nil {
 		return err
+	}
+
+	if err := workspace.ValidateStorage(); err != nil {
+		return fmt.Errorf(
+			"initialize workspace storage: %w",
+			err,
+		)
 	}
 
 	if err := os.MkdirAll(
@@ -103,6 +111,17 @@ func run() error {
 	} else {
 		log.Println(
 			"[sandbox] Bubblewrap launcher initialized",
+		)
+	}
+
+	if mode == "production" {
+		log.Printf(
+			"[workspace] bounded storage initialized: %s",
+			workspace.ProductionRoot,
+		)
+	} else {
+		log.Println(
+			"[workspace] development temporary storage enabled",
 		)
 	}
 

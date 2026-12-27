@@ -24,9 +24,17 @@ type Workspace struct {
 }
 
 func New() (*Workspace, error) {
-	path, err := os.MkdirTemp("", "arcade-game-*")
+	root, err := storageRoot()
 	if err != nil {
-		return nil, fmt.Errorf("create game workspace: %w", err)
+		return nil, err
+	}
+
+	path, err := os.MkdirTemp(root, "arcade-game-*")
+	if err != nil {
+		return nil, fmt.Errorf(
+			"create game workspace: %w",
+			err,
+		)
 	}
 
 	return &Workspace{
