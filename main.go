@@ -20,6 +20,7 @@ import (
 	"charm.land/wish/v2/logging"
 	"github.com/shubhom/arcadeTTY/internal/lifecycle"
 	"github.com/shubhom/arcadeTTY/internal/process"
+	"github.com/shubhom/arcadeTTY/internal/resources"
 	gossh "golang.org/x/crypto/ssh"
 )
 
@@ -29,7 +30,7 @@ const (
 )
 
 var (
-	gameProcessManager = process.NewManager()
+	gameProcessManager *process.Manager
 	appLifecycle       = lifecycle.New()
 	sessionLifecycle   = lifecycle.New()
 )
@@ -61,6 +62,27 @@ func run() error {
 		return fmt.Errorf("open database: %w", err)
 	}
 	defer store.Close()
+
+	manager, err := newGameProcessManager(
+		resources.NewController,
+	)
+	if err != nil {
+		return err
+	}
+
+	gameProcessManager = manager
+
+	mode := env("ARCADE_ENV", "development")
+
+	log.Printf("[resources] environment=%s", mode)
+
+	if mode == "development" {
+		log.Println(
+			"[resources] WARNING: OS resource limits are disabled",
+		)
+	}
+
+	log.Println("[resources] automatic cleanup recovery enabled")
 
 	server, err := wish.NewServer(
 		wish.WithAddress(addr),
@@ -223,4 +245,20 @@ func teaHandler(store *Store) bubbletea.Handler {
 		return newMenuModel(store, user, sess),
 			bubbletea.MakeOptions(sess)
 	}
+}
+
+func newGameProcessManager(
+	newController func() (resources.Controller, error),
+) (*process.Manager, error) {
+	controller, err := newController()
+	if err != nil {
+		return nil, fmt.Errorf(
+			"initialize game resources: %w",
+			err,
+		)
+	}
+
+	return process.NewManagerWithAutomaticRecovery(
+		controller,
+	)
 }
