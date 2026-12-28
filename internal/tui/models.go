@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
+	"log"
 	"strings"
 	"time"
 
@@ -13,15 +13,6 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 )
-
-var usernamePattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{3,20}$`)
-
-func validateUsername(username string) error {
-	if !usernamePattern.MatchString(username) {
-		return errors.New("3-20 characters: letters, numbers, _ or -")
-	}
-	return nil
-}
 
 type windowSized struct {
 	width  int
@@ -166,8 +157,8 @@ func (m *onboardingModel) handleKey(key tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 
 	case "enter":
-		username := strings.TrimSpace(m.username)
-		if err := validateUsername(username); err != nil {
+		username := m.username
+		if err := dbstore.ValidateUsername(username); err != nil {
 			m.errMsg = err.Error()
 			return m, nil
 		}
@@ -180,7 +171,12 @@ func (m *onboardingModel) handleKey(key tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if err != nil {
 			if errors.Is(err, dbstore.ErrUsernameTaken) {
 				m.errMsg = "That username is already taken"
+			} else if errors.Is(err, dbstore.ErrIdentityRegistered) {
+				m.errMsg = "This SSH key is already registered. Reconnect to continue."
+			} else if errors.Is(err, dbstore.ErrInvalidUsername) {
+				m.errMsg = dbstore.ErrInvalidUsername.Error()
 			} else {
+				log.Printf("[store] account creation failed: %q", err.Error())
 				m.errMsg = "Could not create account"
 			}
 			return m, nil
@@ -194,8 +190,13 @@ func (m *onboardingModel) handleKey(key tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 
 	default:
-		if key.Text != "" && len(m.username) < 20 {
-			m.username += key.Text
+		if key.Text != "" {
+			username, err := appendUsernameText(m.username, key.Text)
+			if err != nil {
+				m.errMsg = dbstore.ErrInvalidUsername.Error()
+				return m, nil
+			}
+			m.username = username
 			m.errMsg = ""
 		}
 	}
@@ -340,7 +341,8 @@ func (m *menuModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.gameRunning = false
 
 		if msg.Err != nil {
-			m.notice = "Game exited: " + msg.Err.Error()
+			log.Printf("[game] game execution failed: %q", msg.Err.Error())
+			m.notice = "Game exited unexpectedly. Please try again."
 			return m, requestWindowSizeCmd()
 		}
 		if msg.Score <= 0 || msg.GameSlug == "" {
@@ -355,7 +357,8 @@ func (m *menuModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			msg.Score,
 		)
 		if serr != nil {
-			m.notice = "Could not save score: " + serr.Error()
+			log.Printf("[store] score submission failed: %q", serr.Error())
+			m.notice = "Could not save score. Please try again."
 			return m, requestWindowSizeCmd()
 		}
 		if inserted {
@@ -512,7 +515,8 @@ func newScoresModel(store *dbstore.Store, user *dbstore.User, launch GameLaunche
 
 	games, err := store.ListGames(context.Background())
 	if err != nil {
-		m.errMsg = err.Error()
+		log.Printf("[store] high-score lookup failed: %q", err.Error())
+		m.errMsg = "Could not load high scores"
 		return m
 	}
 	m.games = games
@@ -520,14 +524,16 @@ func newScoresModel(store *dbstore.Store, user *dbstore.User, launch GameLaunche
 	for _, g := range games {
 		rows, err := store.TopScoresWithNames(context.Background(), g.Slug, 10)
 		if err != nil {
-			m.errMsg = err.Error()
+			log.Printf("[store] high-score lookup failed: %q", err.Error())
+			m.errMsg = "Could not load high scores"
 			return m
 		}
 		m.scores[g.Slug] = rows
 
 		best, err := store.UserBestForGame(context.Background(), user.ID, g.Slug)
 		if err != nil {
-			m.errMsg = err.Error()
+			log.Printf("[store] high-score lookup failed: %q", err.Error())
+			m.errMsg = "Could not load high scores"
 			return m
 		}
 		m.userBests[g.Slug] = best
@@ -736,8 +742,8 @@ func (m *renameModel) handleKey(key tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return newMenuModel(m.store, m.user, m.launch, m.windowSized), nil
 
 	case "enter":
-		username := strings.TrimSpace(m.username)
-		if err := validateUsername(username); err != nil {
+		username := m.username
+		if err := dbstore.ValidateUsername(username); err != nil {
 			m.errMsg = err.Error()
 			return m, nil
 		}
@@ -748,7 +754,10 @@ func (m *renameModel) handleKey(key tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		); err != nil {
 			if errors.Is(err, dbstore.ErrUsernameTaken) {
 				m.errMsg = "That username is already taken"
+			} else if errors.Is(err, dbstore.ErrInvalidUsername) {
+				m.errMsg = dbstore.ErrInvalidUsername.Error()
 			} else {
+				log.Printf("[store] username update failed: %q", err.Error())
 				m.errMsg = "Could not update username"
 			}
 			return m, nil
@@ -763,8 +772,13 @@ func (m *renameModel) handleKey(key tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 
 	default:
-		if key.Text != "" && len(m.username) < 20 {
-			m.username += key.Text
+		if key.Text != "" {
+			username, err := appendUsernameText(m.username, key.Text)
+			if err != nil {
+				m.errMsg = dbstore.ErrInvalidUsername.Error()
+				return m, nil
+			}
+			m.username = username
 			m.errMsg = ""
 		}
 	}

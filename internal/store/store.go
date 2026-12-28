@@ -194,19 +194,33 @@ func (s *Store) CreateUser(
 	publicKey string,
 	username string,
 ) (*User, error) {
+	if err := ValidateUsername(username); err != nil {
+		return nil, err
+	}
+
 	ctx, cancel := context.WithTimeout(ctx, databaseOperationTimeout)
 	defer cancel()
 
+	// Only a username conflict is ignored. A duplicate fingerprint
+	// remains a distinct unique-constraint error.
 	res, err := s.db.ExecContext(ctx, `
 		INSERT INTO users (username, fingerprint, public_key)
 		VALUES (?, ?, ?)
+		ON CONFLICT(username) DO NOTHING
 	`, username, fingerprint, publicKey)
-
 	if err != nil {
-		if strings.Contains(err.Error(), "UNIQUE constraint failed: users.username") {
-			return nil, ErrUsernameTaken
+		if isUniqueConstraint(err) {
+			return nil, ErrIdentityRegistered
 		}
 		return nil, err
+	}
+
+	count, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if count == 0 {
+		return nil, ErrUsernameTaken
 	}
 
 	id, err := res.LastInsertId()
@@ -227,20 +241,35 @@ func (s *Store) UpdateUsername(
 	userID int64,
 	username string,
 ) error {
+	if err := ValidateUsername(username); err != nil {
+		return err
+	}
+
 	ctx, cancel := context.WithTimeout(ctx, databaseOperationTimeout)
 	defer cancel()
 
-	_, err := s.db.ExecContext(ctx, `
+	res, err := s.db.ExecContext(ctx, `
 		UPDATE users
 		SET username = ?, updated_at = datetime('now')
 		WHERE id = ?
 	`, username, userID)
-
-	if err != nil &&
-		strings.Contains(err.Error(), "UNIQUE constraint failed: users.username") {
-		return ErrUsernameTaken
+	if err != nil {
+		// The username is the only unique column this operation modifies.
+		if isUniqueConstraint(err) {
+			return ErrUsernameTaken
+		}
+		return err
 	}
-	return err
+
+	count, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count == 0 {
+		return ErrUserNotFound
+	}
+
+	return nil
 }
 
 func (s *Store) ListGames(ctx context.Context) ([]GameRow, error) {

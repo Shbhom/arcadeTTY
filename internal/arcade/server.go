@@ -403,7 +403,8 @@ func teaHandler(
 
 		user, err := store.UserByFingerprint(sess.Context(), fingerprint)
 		if err != nil {
-			return tui.NewError("Database error: " + err.Error()),
+			log.Printf("[store] user lookup failed: %q", err.Error())
+			return tui.NewError("Could not load your account. Please reconnect."),
 				bubbletea.MakeOptions(sess)
 		}
 

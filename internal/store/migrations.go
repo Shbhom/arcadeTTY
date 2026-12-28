@@ -6,7 +6,7 @@ import (
 	"fmt"
 )
 
-const currentSchemaVersion = 2
+const currentSchemaVersion = 3
 
 // The triggers enforce the new constraints without rebuilding legacy tables.
 const integrityGuards = `
@@ -76,6 +76,8 @@ func migrateDatabase(ctx context.Context, db *sql.DB) error {
 			err = execBaselineMigration(ctx, tx)
 		case 2:
 			err = migrateIntegrityGuards(ctx, tx)
+		case 3:
+			err = migrateUsernameGuards(ctx, tx)
 		default:
 			return fmt.Errorf("missing schema migration %d", next)
 		}
@@ -156,6 +158,56 @@ func migrateIntegrityGuards(ctx context.Context, tx *sql.Tx) error {
 
 	if _, err := tx.ExecContext(ctx, integrityGuards); err != nil {
 		return fmt.Errorf("install integrity guards: %w", err)
+	}
+
+	return nil
+}
+
+// Username validity is enforced for direct database writes as well as
+// Store API calls. instr explicitly rejects embedded NUL bytes, which
+// SQLite string pattern operations can otherwise treat as terminators.
+const usernameGuards = `
+CREATE TRIGGER arcade_users_validate_insert
+BEFORE INSERT ON users
+WHEN typeof(NEW.username) <> 'text'
+	OR length(CAST(NEW.username AS BLOB)) NOT BETWEEN 3 AND 20
+	OR instr(NEW.username, char(0)) > 0
+	OR NEW.username GLOB '*[^A-Za-z0-9_-]*'
+BEGIN
+	SELECT RAISE(ABORT, 'invalid username');
+END;
+
+CREATE TRIGGER arcade_users_validate_update
+BEFORE UPDATE OF username ON users
+WHEN typeof(NEW.username) <> 'text'
+	OR length(CAST(NEW.username AS BLOB)) NOT BETWEEN 3 AND 20
+	OR instr(NEW.username, char(0)) > 0
+	OR NEW.username GLOB '*[^A-Za-z0-9_-]*'
+BEGIN
+	SELECT RAISE(ABORT, 'invalid username');
+END;
+`
+
+func migrateUsernameGuards(ctx context.Context, tx *sql.Tx) error {
+	var invalid bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM users
+			WHERE typeof(username) <> 'text'
+				OR length(CAST(username AS BLOB)) NOT BETWEEN 3 AND 20
+				OR instr(username, char(0)) > 0
+				OR username GLOB '*[^A-Za-z0-9_-]*'
+		)
+	`).Scan(&invalid); err != nil {
+		return fmt.Errorf("check existing usernames: %w", err)
+	}
+
+	if invalid {
+		return fmt.Errorf("database contains invalid usernames; repair required before migration")
+	}
+
+	if _, err := tx.ExecContext(ctx, usernameGuards); err != nil {
+		return fmt.Errorf("install username guards: %w", err)
 	}
 
 	return nil
