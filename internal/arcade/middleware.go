@@ -124,7 +124,10 @@ func sessionAdmissionMiddleware(
 	}
 }
 
-func managedTeaMiddleware(handler managedTeaHandler) wish.Middleware {
+func managedTeaMiddleware(
+	handler managedTeaHandler,
+	sessionTimeout time.Duration,
+) wish.Middleware {
 	return func(next ssh.Handler) ssh.Handler {
 		return func(sess ssh.Session) {
 			sessionPTY, _, accepted := sess.Pty()
@@ -134,8 +137,33 @@ func managedTeaMiddleware(handler managedTeaHandler) wish.Middleware {
 				return
 			}
 
-			ctx, cancel := context.WithCancel(sess.Context())
+			state := getSSHSessionState(sess.Context())
+			if state == nil || state.conn == nil || sessionTimeout <= 0 {
+				wish.Fatalln(sess, "Session lifetime unavailable.")
+				return
+			}
+
+			// sessionAdmissionMiddleware invokes this only after a
+			// native interactive session has claimed its admission slot.
+			ctx, cancel := newSessionLifetimeContext(sess.Context(), sessionTimeout)
 			defer cancel()
+
+			// Cancellation first allows Bubble Tea and any active game to
+			// clean up. If SSH output or channel exit blocks, close the
+			// underlying TCP transport after a bounded grace period.
+			go watchSessionLifetime(
+				ctx,
+				sess.Context(),
+				sessionLifetimeCloseGrace,
+				state.conn.Close,
+			)
+
+			defer func() {
+				if sessionLifetimeExpired(ctx) {
+					log.Println("[session] admitted session time limit reached")
+					wish.Fatalln(sess, "ArcadeTTY session time limit reached. Please reconnect.")
+				}
+			}()
 
 			stopShutdown := context.AfterFunc(
 				sessionLifecycle.Context(),
@@ -148,12 +176,11 @@ func managedTeaMiddleware(handler managedTeaHandler) wish.Middleware {
 			}
 
 			model, opts := handler(ctx, sess)
-			if model == nil {
-				next(sess)
+			if ctx.Err() != nil {
 				return
 			}
-
-			if ctx.Err() != nil {
+			if model == nil {
+				next(sess)
 				return
 			}
 
@@ -210,6 +237,12 @@ func managedTeaMiddleware(handler managedTeaHandler) wish.Middleware {
 
 			if runErr != nil {
 				log.Printf("[session] program exited: %v", runErr)
+			}
+
+			// The deferred notice sends the exit status on lifetime
+			// expiry. singleSessionChannel then closes the connection.
+			if sessionLifetimeExpired(ctx) {
+				return
 			}
 
 			next(sess)

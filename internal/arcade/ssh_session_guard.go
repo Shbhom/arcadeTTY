@@ -25,6 +25,7 @@ type sshSessionState struct {
 	channelOpened atomic.Bool
 
 	timer *time.Timer
+	conn  net.Conn
 }
 
 func sessionConnectionCallback(
@@ -41,6 +42,10 @@ func sessionConnectionCallback(
 		if state.phase.Load() != sshSessionPending {
 			return nil
 		}
+
+		// Retain the transport for the bounded, post-admission expiry
+		// fallback. Publish it before the session context becomes visible.
+		state.conn = conn
 
 		state.timer = time.AfterFunc(timeout, func() {
 			if state.phase.CompareAndSwap(

@@ -55,6 +55,11 @@ func run() error {
 		return err
 	}
 
+	sessionTimeout, err := configuredSessionLifetime()
+	if err != nil {
+		return err
+	}
+
 	admissions, err := newAdmissionState()
 	if err != nil {
 		return fmt.Errorf(
@@ -191,6 +196,7 @@ func run() error {
 	)
 
 	log.Printf("[games] max_execution_duration=%s", gameTimeout)
+	log.Printf("[session] max_lifetime=%s", sessionTimeout)
 
 	server, err := wish.NewServer(
 		wish.WithAddress(addr),
@@ -200,6 +206,7 @@ func run() error {
 		wish.WithMiddleware(
 			managedTeaMiddleware(
 				teaHandler(store, admissions, gameTimeout),
+				sessionTimeout,
 			),
 			sessionAdmissionMiddleware(
 				admissions.sessions,
@@ -411,7 +418,7 @@ func teaHandler(
 				bubbletea.MakeOptions(sess)
 		}
 
-		user, err := store.UserByFingerprint(sess.Context(), fingerprint)
+		user, err := store.UserByFingerprint(ctx, fingerprint)
 		if err != nil {
 			log.Printf("[store] user lookup failed: %q", err.Error())
 			return tui.NewError("Could not load your account. Please reconnect."),
