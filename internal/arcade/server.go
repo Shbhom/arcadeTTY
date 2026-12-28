@@ -29,11 +29,6 @@ import (
 	gossh "golang.org/x/crypto/ssh"
 )
 
-const (
-	fingerprintKey   = "arcade-pubkey-fingerprint"
-	authorizedKeyKey = "arcade-pubkey-authorized"
-)
-
 var (
 	gameProcessManager  *process.Manager
 	gameSandboxLauncher sandbox.Launcher
@@ -63,6 +58,52 @@ func run() error {
 	}
 
 	defer admissions.closeAdmission()
+
+	maxConnections, err := admissionInt(
+		"ARCADE_MAX_CONNECTIONS",
+		64,
+		1,
+	)
+	if err != nil {
+		return err
+	}
+
+	sessionLimits := admissions.sessions.Snapshot()
+
+	if maxConnections <= sessionLimits.Limit ||
+		maxConnections-sessionLimits.Limit <= sessionLimits.MaxWaiting {
+		return fmt.Errorf(
+			"maximum TCP connections must exceed active and waiting session capacity",
+		)
+	}
+
+	maxSessionsPerUser, err := admissionInt(
+		"ARCADE_MAX_SESSIONS_PER_USER",
+		1,
+		1,
+	)
+	if err != nil {
+		return err
+	}
+
+	identities, err := newSSHIdentityGate(
+		maxSessionsPerUser,
+		maxConnections,
+	)
+	if err != nil {
+		return fmt.Errorf(
+			"initialize identity admission: %w",
+			err,
+		)
+	}
+
+	defer identities.CloseAdmission()
+
+	log.Printf(
+		"[admission] max_sessions_per_user=%d",
+		maxSessionsPerUser,
+	)
+
 	launcher, err := newGameSandboxLauncher(
 		sandbox.NewLauncher,
 	)
@@ -146,7 +187,7 @@ func run() error {
 	server, err := wish.NewServer(
 		wish.WithAddress(addr),
 		wish.WithHostKeyPath(hostKeyPath),
-		wish.WithPublicKeyAuth(publicKeyAuth),
+		arcadeSSHPolicy,
 		ssh.AllocatePty(),
 		wish.WithMiddleware(
 			managedTeaMiddleware(
@@ -158,6 +199,7 @@ func run() error {
 			),
 			activeterm.Middleware(),
 			logging.Middleware(),
+			identityAdmissionMiddleware(identities),
 		),
 	)
 	if err != nil {
@@ -171,11 +213,52 @@ func run() error {
 	)
 	defer stopSignals()
 
-	listener, err := net.Listen("tcp", addr)
+	rawListener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("create SSH listener: %w", err)
 	}
+	defer rawListener.Close()
+
+	listener, err := newLimitedListener(
+		rawListener,
+		maxConnections,
+	)
+	if err != nil {
+		return fmt.Errorf("initialize connection limits: %w", err)
+	}
+
+	defer listener.CloseConnections()
 	defer listener.Close()
+
+	log.Printf(
+		"[ssh] max_connections=%d handshake_timeout=%s",
+		maxConnections,
+		server.HandshakeTimeout,
+	)
+
+	guard, err := configuredSSHConnectionGuard(
+		maxConnections,
+	)
+	if err != nil {
+		return fmt.Errorf(
+			"initialize SSH connection guard: %w",
+			err,
+		)
+	}
+
+	listener.guard = guard
+
+	log.Printf(
+		"[ssh] global_rate=%d/s global_burst=%d "+
+			"source_rate=%d/s source_burst=%d "+
+			"source_connections=%d max_sources=%d",
+		guard.config.GlobalRate,
+		guard.config.GlobalBurst,
+		guard.config.SourceRate,
+		guard.config.SourceBurst,
+		guard.config.SourceLimit,
+		guard.config.MaxSources,
+	)
 
 	serveDone := make(chan error, 1)
 
@@ -208,7 +291,7 @@ func run() error {
 
 	// Prevent new admissions before closing the listener.
 	// Reject queued requests before closing lifecycle admission.
-	admissions.closeAdmission()
+	identities.CloseAdmission()
 
 	sessionLifecycle.CloseAdmission()
 	appLifecycle.CloseAdmission()
@@ -229,6 +312,10 @@ func run() error {
 			serveErr = fmt.Errorf("SSH listener: %w", err)
 		}
 	}
+
+	// The listener and serving goroutine have already stopped.
+	// Pending connections must not delay graceful shutdown.
+	listener.ClosePendingConnections()
 
 	shutdownErr := shutdownServer(server)
 
@@ -251,17 +338,13 @@ func env(key, fallback string) string {
 // This is intentionally open registration. If you later want invite-only
 // access, check the fingerprint against SQLite here and return false for
 // unknown keys. That would disable self-registration.
-func publicKeyAuth(ctx ssh.Context, key ssh.PublicKey) bool {
-	if key == nil {
-		return false
-	}
-
-	ctx.SetValue(fingerprintKey, gossh.FingerprintSHA256(key))
-	ctx.SetValue(
-		authorizedKeyKey,
-		strings.TrimSpace(string(gossh.MarshalAuthorizedKey(key))),
-	)
-	return true
+// publicKeyAuth intentionally permits open registration.
+// SSH verifies possession of the corresponding private key.
+func publicKeyAuth(
+	_ ssh.Context,
+	key ssh.PublicKey,
+) bool {
+	return key != nil
 }
 
 func teaHandler(
@@ -300,20 +383,18 @@ func teaHandler(
 			terminal.Window.Height,
 		)
 
-		fingerprint, _ := sess.Context().Value(fingerprintKey).(string)
-		authorizedKey, _ := sess.Context().Value(authorizedKeyKey).(string)
+		pk := sess.PublicKey()
 
-		// Fallback if context values are missing.
-		if pk := sess.PublicKey(); pk != nil {
-			if fingerprint == "" {
-				fingerprint = gossh.FingerprintSHA256(pk)
-			}
-			if authorizedKey == "" {
-				authorizedKey = strings.TrimSpace(
-					string(gossh.MarshalAuthorizedKey(pk)),
-				)
-			}
+		if pk == nil {
+			return tui.NewError("Could not identify SSH public key."),
+				bubbletea.MakeOptions(sess)
 		}
+
+		fingerprint := gossh.FingerprintSHA256(pk)
+
+		authorizedKey := strings.TrimSpace(
+			string(gossh.MarshalAuthorizedKey(pk)),
+		)
 
 		if fingerprint == "" || authorizedKey == "" {
 			return tui.NewError("Could not identify SSH public key."),
