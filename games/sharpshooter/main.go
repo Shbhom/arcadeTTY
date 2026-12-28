@@ -614,7 +614,6 @@ func (g *game) Draw(fb *engine.FrameBuffer) {
 	switch g.phase {
 	case phaseStart:
 		g.drawStart(fb)
-		gamestart.DrawWarning(fb, g.startCountdown.Status(time.Now()))
 	case phasePlaying:
 		g.drawWorld(fb)
 	case phaseOver:
@@ -707,10 +706,11 @@ func (g *game) drawStart(fb *engine.FrameBuffer) {
 		engine.Cell{Character: ' ', Background: engine.RGB(8, 12, 20)})
 
 	w, h := fb.Width(), fb.Height()
-	y := h/2 - 8
-	if y < 1 {
-		y = 1
-	}
+	const boxHeight = 16
+	status := g.startCountdown.Status(time.Now())
+	layout := gamestart.LayoutStartScreen(h, boxHeight, status)
+	gamestart.DrawWarning(fb, status, layout)
+	y := layout.ContentY + 2
 
 	centerText(fb, y, "S H A R P S H O O T E R", engine.RGB(255, 220, 120))
 	centerText(fb, y+2, "a 60-second cardboard range", engine.RGB(160, 170, 190))
@@ -733,11 +733,7 @@ func (g *game) drawStart(fb *engine.FrameBuffer) {
 	if bx < 0 {
 		bx = 0
 	}
-	by := y - 2
-	if by < 0 {
-		by = 0
-	}
-	fb.DrawBox(bx, by, 46, 16, engine.RGB(40, 55, 80))
+	fb.DrawBox(bx, layout.ContentY, 46, boxHeight, engine.RGB(40, 55, 80))
 }
 
 func (g *game) drawOver(fb *engine.FrameBuffer) {

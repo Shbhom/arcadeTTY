@@ -842,7 +842,6 @@ func (g *game) Draw(fb *engine.FrameBuffer) {
 	switch g.phase {
 	case phaseStart:
 		g.drawStart(fb)
-		gamestart.DrawWarning(fb, g.startCountdown.Status(time.Now()))
 	case phasePlaying:
 		g.drawWorld(fb)
 	case phaseOver:
@@ -961,11 +960,20 @@ func (g *game) drawStart(fb *engine.FrameBuffer) {
 	fillRect(fb, 0, 0, fb.Width(), fb.Height(),
 		engine.Cell{Character: ' ', Background: engine.RGB(8, 12, 20)})
 
-	h := fb.Height()
-	y := h/2 - 10
-	if y < 1 {
-		y = 1
+	// Include the leaderboard and personal-best rows in the centered block.
+	contentRows := 11
+	if g.ctx != nil && len(g.ctx.TopScores) > 0 {
+		contentRows += min(len(g.ctx.TopScores), 10) + 5
+		if g.ctx.UserBest > 0 {
+			contentRows++
+		}
+	} else if g.ctx != nil {
+		contentRows += 2
 	}
+	status := g.startCountdown.Status(time.Now())
+	layout := gamestart.LayoutStartScreen(fb.Height(), contentRows, status)
+	gamestart.DrawWarning(fb, status, layout)
+	y := layout.ContentY
 
 	centerText(fb, y, " ▄▀█ █▀█ █▀▀ ▄▀█ █▀▄ █▀▀", colPrimary)
 	y++

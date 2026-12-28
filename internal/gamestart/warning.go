@@ -6,11 +6,44 @@ import (
 	"glonk.dev/engine"
 )
 
-// DrawWarning overlays a two-line footer on the start screen. Its position
-// depends on the actual terminal height, rather than a particular game's
-// layout, so the warning also remains visible on short terminals.
-func DrawWarning(fb *engine.FrameBuffer, status Status) {
-	if status.Phase != Warning || fb.Width() <= 0 || fb.Height() <= 0 {
+// StartScreenLayout positions the warning immediately above the game's
+// content, treating the two as one vertically centered block.
+type StartScreenLayout struct {
+	ContentY    int
+	WarningY    int
+	WarningRows int
+}
+
+// LayoutStartScreen reserves two warning rows and one blank separator when
+// possible. On short terminals, the warning takes priority without covering
+// the first row of game content.
+func LayoutStartScreen(height, contentRows int, status Status) StartScreenLayout {
+	if height <= 0 {
+		return StartScreenLayout{}
+	}
+	contentRows = max(1, contentRows)
+	rows, gap := 0, 0
+	if status.Phase == Warning {
+		switch {
+		case height >= 4:
+			rows, gap = 2, 1
+		case height == 3:
+			rows = 2
+		default:
+			rows = 1
+		}
+	}
+	top := max(0, (height-contentRows-rows-gap)/2)
+	return StartScreenLayout{
+		ContentY:    top + rows + gap,
+		WarningY:    top,
+		WarningRows: rows,
+	}
+}
+
+// DrawWarning paints the warning in the space reserved by LayoutStartScreen.
+func DrawWarning(fb *engine.FrameBuffer, status Status, layout StartScreenLayout) {
+	if status.Phase != Warning || layout.WarningRows == 0 || fb.Width() <= 0 || fb.Height() <= 0 {
 		return
 	}
 
@@ -26,14 +59,17 @@ func DrawWarning(fb *engine.FrameBuffer, status Status) {
 	}
 
 	lines := []string{heading, "ENTER / SPACE to start or auto-return to arcade"}
-	if h == 1 {
+	if layout.WarningRows == 1 {
 		lines = lines[:1]
 	}
 	if len(lines) == 2 && len(lines[1]) > w {
 		lines[1] = "ENTER / SPACE to start"
 	}
 	for i, line := range lines {
-		y := h - len(lines) + i
+		y := layout.WarningY + i
+		if y < 0 || y >= h {
+			continue
+		}
 		for x := 0; x < w; x++ {
 			fb.Set(x, y, engine.Cell{
 				Character:  ' ',
