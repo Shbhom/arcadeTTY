@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/shubhom/arcadeTTY/internal/gamestart"
 	"github.com/shubhom/arcadeTTY/internal/lifecycle"
 	dbstore "github.com/shubhom/arcadeTTY/internal/store"
 
@@ -340,6 +341,12 @@ func (m *menuModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case GameFinishedMsg:
 		m.gameRunning = false
+
+		if errors.Is(msg.Err, gamestart.ErrStartTimeout) {
+			log.Printf("[game] start-screen time limit reached: %q", msg.Err.Error())
+			m.notice = "Game did not start in time. Please select a game to play again."
+			return m, requestWindowSizeCmd()
+		}
 
 		if errors.Is(msg.Err, lifecycle.ErrGameExecutionTimeout) {
 			log.Printf("[game] execution time limit reached: %q", msg.Err.Error())
