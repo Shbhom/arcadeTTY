@@ -5,9 +5,18 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
+	"path/filepath"
 	"strings"
+	"time"
 
 	_ "modernc.org/sqlite"
+)
+
+const (
+	databaseBusyTimeout      = 2000
+	databaseOperationTimeout = 5 * time.Second
+	databaseStartupTimeout   = 10 * time.Second
 )
 
 var ErrUsernameTaken = errors.New("username already taken")
@@ -71,27 +80,73 @@ VALUES ('demo', 'Demo Game', 'Placeholder game. Replace with a real game.');
 `
 
 func OpenStore(path string) (*Store, error) {
-	dsn := "file:" + path +
-		"?_pragma=busy_timeout(5000)" +
-		"&_pragma=journal_mode(WAL)" +
-		"&_pragma=foreign_keys(1)"
-
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, err
+	if strings.TrimSpace(path) == "" {
+		return nil, errors.New("database path is required")
 	}
+
+	if path == ":memory:" {
+		return nil, errors.New("a persistent database path is required")
+	}
+
+	absolutePath, err := filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("resolve database path: %w", err)
+	}
+
+	params := url.Values{}
+
+	params.Add("_pragma", fmt.Sprintf(
+		"busy_timeout(%d)",
+		databaseBusyTimeout,
+	))
+
+	params.Add("_pragma", "journal_mode(WAL)")
+	params.Add("_pragma", "foreign_keys(1)")
+	params.Add("_pragma", "synchronous(FULL)")
+
+	uri := url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(absolutePath),
+		RawQuery: params.Encode(),
+	}
+
+	db, err := sql.Open("sqlite", uri.String())
+	if err != nil {
+		return nil, fmt.Errorf("open SQLite database: %w", err)
+	}
+
+	initialized := false
+
+	defer func() {
+		if !initialized {
+			_ = db.Close()
+		}
+	}()
 
 	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxLifetime(0)
+	db.SetConnMaxIdleTime(0)
 
-	if err := db.Ping(); err != nil {
-		db.Close()
-		return nil, err
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		databaseStartupTimeout,
+	)
+	defer cancel()
+
+	if err := db.PingContext(ctx); err != nil {
+		return nil, fmt.Errorf("connect to SQLite: %w", err)
 	}
 
-	if _, err := db.Exec(schema); err != nil {
-		db.Close()
+	if err := verifyDatabaseSettings(ctx, db); err != nil {
+		return nil, fmt.Errorf("verify SQLite configuration: %w", err)
+	}
+
+	if _, err := db.ExecContext(ctx, schema); err != nil {
 		return nil, fmt.Errorf("migrate database: %w", err)
 	}
+
+	initialized = true
 
 	return &Store{db: db}, nil
 }
@@ -104,6 +159,9 @@ func (s *Store) UserByFingerprint(
 	ctx context.Context,
 	fingerprint string,
 ) (*User, error) {
+	ctx, cancel := context.WithTimeout(ctx, databaseOperationTimeout)
+	defer cancel()
+
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, username, fingerprint, public_key, created_at, updated_at
 		FROM users
@@ -135,6 +193,9 @@ func (s *Store) CreateUser(
 	publicKey string,
 	username string,
 ) (*User, error) {
+	ctx, cancel := context.WithTimeout(ctx, databaseOperationTimeout)
+	defer cancel()
+
 	res, err := s.db.ExecContext(ctx, `
 		INSERT INTO users (username, fingerprint, public_key)
 		VALUES (?, ?, ?)
@@ -165,6 +226,9 @@ func (s *Store) UpdateUsername(
 	userID int64,
 	username string,
 ) error {
+	ctx, cancel := context.WithTimeout(ctx, databaseOperationTimeout)
+	defer cancel()
+
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE users
 		SET username = ?, updated_at = datetime('now')
@@ -179,6 +243,9 @@ func (s *Store) UpdateUsername(
 }
 
 func (s *Store) ListGames(ctx context.Context) ([]GameRow, error) {
+	ctx, cancel := context.WithTimeout(ctx, databaseOperationTimeout)
+	defer cancel()
+
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT slug, name, description
 		FROM games
@@ -207,6 +274,9 @@ func (s *Store) AddScore(
 	gameSlug string,
 	score int,
 ) error {
+	ctx, cancel := context.WithTimeout(ctx, databaseOperationTimeout)
+	defer cancel()
+
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO scores (user_id, game_slug, score)
 		VALUES (?, ?, ?)
@@ -215,6 +285,9 @@ func (s *Store) AddScore(
 }
 
 func (s *Store) TopScores(ctx context.Context, limit int) ([]ScoreRow, error) {
+	ctx, cancel := context.WithTimeout(ctx, databaseOperationTimeout)
+	defer cancel()
+
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT g.name, u.username, s.score, s.created_at
 		FROM scores s
@@ -255,6 +328,9 @@ func (s *Store) AddScoreIfTop10(
 	gameSlug string,
 	score int,
 ) (inserted bool, rank int, err error) {
+	ctx, cancel := context.WithTimeout(ctx, databaseOperationTimeout)
+	defer cancel()
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, 0, err
@@ -334,6 +410,9 @@ func (s *Store) TopScoresWithNames(
 	gameSlug string,
 	limit int,
 ) ([]ScoreWithName, error) {
+	ctx, cancel := context.WithTimeout(ctx, databaseOperationTimeout)
+	defer cancel()
+
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT u.username, s.score
 		FROM scores s
@@ -365,6 +444,9 @@ func (s *Store) UserBestForGame(
 	userID int64,
 	gameSlug string,
 ) (int, error) {
+	ctx, cancel := context.WithTimeout(ctx, databaseOperationTimeout)
+	defer cancel()
+
 	var best sql.NullInt64
 	err := s.db.QueryRowContext(ctx, `
 		SELECT MAX(score) FROM scores
@@ -377,4 +459,56 @@ func (s *Store) UserBestForGame(
 		return 0, nil
 	}
 	return int(best.Int64), nil
+}
+
+func verifyDatabaseSettings(
+	ctx context.Context,
+	db *sql.DB,
+) error {
+	var journalMode string
+
+	if err := db.QueryRowContext(
+		ctx,
+		"PRAGMA journal_mode",
+	).Scan(&journalMode); err != nil {
+		return fmt.Errorf("read journal mode: %w", err)
+	}
+
+	if !strings.EqualFold(journalMode, "wal") {
+		return fmt.Errorf(
+			"expected WAL journal mode, got %q",
+			journalMode,
+		)
+	}
+
+	checks := []struct {
+		pragma string
+		want   int
+	}{
+		{"PRAGMA foreign_keys", 1},
+		{"PRAGMA synchronous", 2},
+		{"PRAGMA busy_timeout", databaseBusyTimeout},
+	}
+
+	for _, check := range checks {
+		var value int
+
+		if err := db.QueryRowContext(
+			ctx,
+			check.pragma,
+		).Scan(&value); err != nil {
+			return fmt.Errorf("read %s: %w", check.pragma, err)
+		}
+
+		if value != check.want {
+			return fmt.Errorf(
+				"%s: expected %d, got %d",
+				check.pragma,
+				check.want,
+				value,
+			)
+		}
+	}
+
+	return nil
 }
