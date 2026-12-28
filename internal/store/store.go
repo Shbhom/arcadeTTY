@@ -94,6 +94,7 @@ func OpenStore(path string) (*Store, error) {
 	}
 
 	params := url.Values{}
+	params.Set("_txlock", "immediate")
 
 	params.Add("_pragma", fmt.Sprintf(
 		"busy_timeout(%d)",
@@ -142,7 +143,7 @@ func OpenStore(path string) (*Store, error) {
 		return nil, fmt.Errorf("verify SQLite configuration: %w", err)
 	}
 
-	if _, err := db.ExecContext(ctx, schema); err != nil {
+	if err := migrateDatabase(ctx, db); err != nil {
 		return nil, fmt.Errorf("migrate database: %w", err)
 	}
 
