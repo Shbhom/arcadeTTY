@@ -6,7 +6,7 @@ import (
 	"fmt"
 )
 
-const currentSchemaVersion = 3
+const currentSchemaVersion = 4
 
 // The triggers enforce the new constraints without rebuilding legacy tables.
 const integrityGuards = `
@@ -78,6 +78,8 @@ func migrateDatabase(ctx context.Context, db *sql.DB) error {
 			err = migrateIntegrityGuards(ctx, tx)
 		case 3:
 			err = migrateUsernameGuards(ctx, tx)
+		case 4:
+			err = migratePersonalBests(ctx, tx)
 		default:
 			return fmt.Errorf("missing schema migration %d", next)
 		}
@@ -210,5 +212,52 @@ func migrateUsernameGuards(ctx context.Context, tx *sql.Tx) error {
 		return fmt.Errorf("install username guards: %w", err)
 	}
 
+	return nil
+}
+
+// personalBestSchema is separate from the legacy scores table. Migration
+// leaves all original records and sqlite_sequence entries untouched.
+const personalBestSchema = `
+CREATE TABLE personal_bests (
+	user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	game_slug TEXT NOT NULL REFERENCES games(slug) ON DELETE CASCADE,
+	score INTEGER NOT NULL CHECK (typeof(score) = 'integer' AND score >= 0),
+	achieved_at TEXT NOT NULL DEFAULT (datetime('now')),
+	PRIMARY KEY (user_id, game_slug)
+);
+
+INSERT INTO personal_bests (user_id, game_slug, score, achieved_at)
+SELECT user_id, game_slug, score, created_at
+FROM (
+	SELECT user_id, game_slug, score, created_at,
+		ROW_NUMBER() OVER (
+			PARTITION BY user_id, game_slug
+			ORDER BY score DESC, created_at ASC, id ASC
+		) AS position
+	FROM scores
+)
+WHERE position = 1;
+
+CREATE INDEX idx_personal_bests_game_rank
+	ON personal_bests(game_slug, score DESC, achieved_at ASC, user_id ASC);
+`
+
+func migratePersonalBests(ctx context.Context, tx *sql.Tx) error {
+	var invalid bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS (SELECT 1 FROM pragma_foreign_key_check)
+			OR EXISTS (
+				SELECT 1 FROM scores
+				WHERE typeof(score) <> 'integer' OR score < 0
+			)
+	`).Scan(&invalid); err != nil {
+		return fmt.Errorf("check legacy scores: %w", err)
+	}
+	if invalid {
+		return fmt.Errorf("invalid legacy scores or foreign keys; repair required before migration")
+	}
+	if _, err := tx.ExecContext(ctx, personalBestSchema); err != nil {
+		return fmt.Errorf("initialize personal bests: %w", err)
+	}
 	return nil
 }

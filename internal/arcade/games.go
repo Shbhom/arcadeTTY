@@ -39,8 +39,8 @@ type gameFinishedMsg struct {
 // The game binary has no DB access, so we write a JSON snapshot with the
 // current top 10 and the user's personal best. The game uses it to show a
 // leaderboard on its start screen, a live rank/target in the HUD, and an
-// achievement line on game-over. The arcade still verifies the score with
-// AddScoreIfTop10 on exit — the game's verdict is provisional.
+// achievement line on game-over. The server computes the final personal
+// best and rank on submission; the launch snapshot is provisional.
 
 type gameContextScore struct {
 	Username string `json:"username"`
@@ -352,7 +352,7 @@ func (c *managedGameCommand) Run() (runErr error) {
 				result.Duration,
 			)
 
-			return result.Err
+			return validateGameResult(ctx, result)
 		},
 		func() error {
 			if err := p.Close(); err != nil {
@@ -365,9 +365,18 @@ func (c *managedGameCommand) Run() (runErr error) {
 
 			return nil
 		},
-		w.ReadScore,
+		func() (int, error) {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+			return w.ReadScore()
+		},
 	)
 	if err != nil {
+		return err
+	}
+
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 

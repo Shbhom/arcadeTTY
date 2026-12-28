@@ -350,7 +350,7 @@ func (m *menuModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, requestWindowSizeCmd()
 		}
 
-		inserted, rank, serr := m.store.AddScoreIfTop10(
+		submission, serr := m.store.SubmitScore(
 			context.Background(),
 			m.user.ID,
 			msg.GameSlug,
@@ -361,10 +361,10 @@ func (m *menuModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.notice = "Could not save score. Please try again."
 			return m, requestWindowSizeCmd()
 		}
-		if inserted {
-			m.notice = fmt.Sprintf("✓ Score saved: %d points (#%d)", msg.Score, rank)
+		if submission.NewPersonalBest {
+			m.notice = fmt.Sprintf("✓ Personal best saved: %d points (#%d)", submission.PersonalBest, submission.Rank)
 		} else {
-			m.notice = fmt.Sprintf("Score %d not saved (outside top 10)", msg.Score)
+			m.notice = fmt.Sprintf("Score %d · Personal best %d", msg.Score, submission.PersonalBest)
 		}
 		return m, requestWindowSizeCmd()
 

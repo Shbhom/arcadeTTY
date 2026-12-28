@@ -209,7 +209,7 @@ func TestUsernameMigrationFromVersionTwo(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = s.Close() })
-			assertMigrationInt(t, s.db, "PRAGMA user_version", 3)
+			assertMigrationInt(t, s.db, "PRAGMA user_version", currentSchemaVersion)
 			assertMigrationInt(t, s.db, "SELECT COUNT(*) FROM users WHERE id = 42 AND username = 'LegacyName'", 1)
 			assertMigrationInt(t, s.db, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'", 6)
 		})
