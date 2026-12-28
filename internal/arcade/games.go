@@ -104,11 +104,12 @@ type managedGameCommand struct {
 
 	score int
 
-	stdin      io.Reader
-	stdout     io.Writer
-	sessionCtx context.Context
-	gameTicket *admission.Ticket
-	cancelWait context.CancelFunc
+	stdin            io.Reader
+	stdout           io.Writer
+	sessionCtx       context.Context
+	executionTimeout time.Duration
+	gameTicket       *admission.Ticket
+	cancelWait       context.CancelFunc
 }
 
 func (c *managedGameCommand) SetStdin(r io.Reader) {
@@ -159,7 +160,7 @@ func finalizeGame(
 
 func (c *managedGameCommand) Run() (runErr error) {
 	if c.gameTicket == nil || c.cancelWait == nil ||
-		c.sessionCtx == nil {
+		c.sessionCtx == nil || c.executionTimeout <= 0 {
 		return errors.New("game admission is not initialized")
 	}
 
@@ -236,6 +237,18 @@ func (c *managedGameCommand) Run() (runErr error) {
 		releaseGame()
 		releaseLifecycle()
 	}
+
+	// The execution deadline starts only after claiming a game slot.
+	// It covers preparation, process execution and score extraction.
+	// Cleanup still uses the process manager's independent deadlines.
+	ctx, cancelExecution := newGameExecutionContext(ctx, c.executionTimeout)
+	defer cancelExecution()
+	defer func() {
+		runErr = gameExecutionError(ctx, runErr)
+		if runErr != nil {
+			c.score = 0
+		}
+	}()
 
 	// Create execution-owned workspace.
 	w, err := workspace.New()
@@ -343,7 +356,10 @@ func (c *managedGameCommand) Run() (runErr error) {
 				)
 			}
 
-			result := p.Wait()
+			result, err := p.WaitContext(ctx)
+			if err != nil {
+				return err
+			}
 
 			log.Printf(
 				"game exited: id=%s code=%d duration=%s",
@@ -399,6 +415,7 @@ func launchGame(
 	slug, gameName string,
 	gameGate *admission.Gate,
 	waitTimeout time.Duration,
+	executionTimeout time.Duration,
 ) (*tui.GameRequest, error) {
 	if appLifecycle.IsShuttingDown() {
 		return nil, lifecycle.ErrShuttingDown
@@ -412,6 +429,10 @@ func launchGame(
 		return nil, errors.New(
 			"game admission is not initialized",
 		)
+	}
+
+	if executionTimeout <= 0 {
+		return nil, errors.New("game execution timeout must be positive")
 	}
 
 	if _, err := resolveGameBinary(slug); err != nil {
@@ -433,14 +454,15 @@ func launchGame(
 	deadline, _ := waitCtx.Deadline()
 
 	cmd := &managedGameCommand{
-		sess:       sess,
-		sessionCtx: ctx,
-		gameSlug:   slug,
-		gameName:   gameName,
-		store:      store,
-		user:       user,
-		gameTicket: ticket,
-		cancelWait: cancelWait,
+		sess:             sess,
+		sessionCtx:       ctx,
+		executionTimeout: executionTimeout,
+		gameSlug:         slug,
+		gameName:         gameName,
+		store:            store,
+		user:             user,
+		gameTicket:       ticket,
+		cancelWait:       cancelWait,
 	}
 
 	command := tea.Exec(cmd, func(err error) tea.Msg {

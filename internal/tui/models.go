@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/shubhom/arcadeTTY/internal/lifecycle"
 	dbstore "github.com/shubhom/arcadeTTY/internal/store"
 
 	tea "charm.land/bubbletea/v2"
@@ -339,6 +340,12 @@ func (m *menuModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case GameFinishedMsg:
 		m.gameRunning = false
+
+		if errors.Is(msg.Err, lifecycle.ErrGameExecutionTimeout) {
+			log.Printf("[game] execution time limit reached: %q", msg.Err.Error())
+			m.notice = "Game time limit reached. Please select a game to play again."
+			return m, requestWindowSizeCmd()
+		}
 
 		if msg.Err != nil {
 			log.Printf("[game] game execution failed: %q", msg.Err.Error())

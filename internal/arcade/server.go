@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	dbstore "github.com/shubhom/arcadeTTY/internal/store"
 	"github.com/shubhom/arcadeTTY/internal/tui"
@@ -48,6 +49,11 @@ func run() error {
 		"ARCADE_HOST_KEY",
 		".ssh/arcade_ed25519",
 	)
+
+	gameTimeout, err := configuredGameExecutionTimeout()
+	if err != nil {
+		return err
+	}
 
 	admissions, err := newAdmissionState()
 	if err != nil {
@@ -184,6 +190,8 @@ func run() error {
 		admissions.waitTimeout,
 	)
 
+	log.Printf("[games] max_execution_duration=%s", gameTimeout)
+
 	server, err := wish.NewServer(
 		wish.WithAddress(addr),
 		wish.WithHostKeyPath(hostKeyPath),
@@ -191,7 +199,7 @@ func run() error {
 		ssh.AllocatePty(),
 		wish.WithMiddleware(
 			managedTeaMiddleware(
-				teaHandler(store, admissions),
+				teaHandler(store, admissions, gameTimeout),
 			),
 			sessionAdmissionMiddleware(
 				admissions.sessions,
@@ -350,6 +358,7 @@ func publicKeyAuth(
 func teaHandler(
 	store *dbstore.Store,
 	admissions *admissionState,
+	gameTimeout time.Duration,
 ) managedTeaHandler {
 	return func(
 		ctx context.Context,
@@ -369,6 +378,7 @@ func teaHandler(
 				gameName,
 				admissions.games,
 				admissions.waitTimeout,
+				gameTimeout,
 			)
 		}
 		// Temporary debug logging for native PTY verification.
