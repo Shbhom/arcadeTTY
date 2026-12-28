@@ -15,6 +15,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/shubhom/arcadeTTY/internal/gamestart"
+
 	"glonk.dev/engine"
 	"glonk.dev/geometry"
 	"glonk.dev/sprite"
@@ -283,6 +285,8 @@ type particle struct {
 }
 
 type game struct {
+	startCountdown gamestart.Countdown
+
 	ctx *arcadeContext
 
 	phase    int
@@ -594,11 +598,18 @@ func (g *game) Update(dt float64, in *engine.Input) error {
 
 	switch g.phase {
 	case phaseStart:
-		if in.Started(engine.KeyEnter) || in.Started(' ') {
-			g.reset()
-		}
 		if in.Pressed(engine.KeyEscape) {
 			return engine.ErrQuit
+		}
+		status := g.startCountdown.Step(
+			time.Now(),
+			in.Started(engine.KeyEnter) || in.Started(' '),
+		)
+		switch status.Phase {
+		case gamestart.Expired:
+			return engine.ErrQuit
+		case gamestart.Started:
+			g.reset()
 		}
 		return nil
 
@@ -831,6 +842,7 @@ func (g *game) Draw(fb *engine.FrameBuffer) {
 	switch g.phase {
 	case phaseStart:
 		g.drawStart(fb)
+		gamestart.DrawWarning(fb, g.startCountdown.Status(time.Now()))
 	case phasePlaying:
 		g.drawWorld(fb)
 	case phaseOver:
@@ -1083,6 +1095,12 @@ func main() {
 	err := engine.Run(context.Background(), g, engine.Config{
 		FPS: 30,
 	})
+
+	// An expired initial start screen is distinct from a completed game.
+	// Exit before attempting any score write.
+	if g.startCountdown.TimedOut() {
+		os.Exit(gamestart.ExpiredExitCode)
+	}
 
 	if path := os.Getenv("ARCADE_SCORE_FILE"); path != "" && g.best > 0 {
 		if werr := os.WriteFile(
