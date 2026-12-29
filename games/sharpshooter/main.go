@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/shubhom/arcadeTTY/internal/gamestart"
+	"github.com/shubhom/arcadeTTY/internal/gametemplate"
+	templateglonk "github.com/shubhom/arcadeTTY/internal/gametemplate/glonk"
 
 	"glonk.dev/engine"
 	"glonk.dev/geometry"
@@ -678,111 +680,61 @@ func (g *game) drawCrosshair(fb *engine.FrameBuffer) {
 }
 
 func (g *game) drawHUD(fb *engine.FrameBuffer) {
-	fillRect(fb, 0, 0, 30, 9, engine.Cell{Character: ' ', Background: engine.RGB(10, 14, 22)})
-
-	fb.DrawText(1, 0, fmt.Sprintf(" SCORE  %d", g.score), engine.RGB(255, 220, 120))
-	fb.DrawText(1, 1, fmt.Sprintf(" TIME   %.1f", g.timeLeft), engine.RGB(230, 235, 245))
-
-	missColor := engine.RGB(160, 170, 190)
-	if g.misses >= maxMisses-1 {
-		missColor = engine.RGB(255, 80, 80)
-	}
-	fb.DrawText(1, 2, fmt.Sprintf(" MISSES %d/%d", g.misses, maxMisses), missColor)
-
-	fb.DrawText(1, 3, fmt.Sprintf(" STREAK %d", g.streak), engine.RGB(120, 220, 255))
-
 	acc := 0.0
 	if g.shots > 0 {
 		acc = float64(g.hits) / float64(g.shots) * 100
 	}
-	fb.DrawText(1, 4, fmt.Sprintf(" ACC    %.0f%%", acc), engine.RGB(160, 170, 190))
-
-	fb.DrawText(1, 6, " WASD move · mouse/arrows aim", engine.RGB(100, 110, 130))
-	fb.DrawText(1, 7, " SPACE shoot · ESC quit", engine.RGB(100, 110, 130))
+	templateglonk.HUD(fb, 0, 0, gametemplate.HUD{Statistics: []gametemplate.Statistic{
+		{Label: "SCORE", Value: strconv.Itoa(g.score)},
+		{Label: "TIME", Value: fmt.Sprintf("%.1f", g.timeLeft)},
+		{Label: "MISSES", Value: fmt.Sprintf("%d/%d", g.misses, maxMisses)},
+		{Label: "STREAK", Value: strconv.Itoa(g.streak)},
+		{Label: "ACCURACY", Value: fmt.Sprintf("%.0f%%", acc)},
+	}})
+	templateglonk.ControlsFooter(fb, []gametemplate.Control{
+		{Keys: []string{"WASD"}, Action: "move"},
+		{Keys: []string{"mouse/arrows"}, Action: "aim"},
+		{Keys: []string{"SPACE/left click"}, Action: "shoot"},
+	})
 }
 
 func (g *game) drawStart(fb *engine.FrameBuffer) {
-	fillRect(fb, 0, 0, fb.Width(), fb.Height(),
-		engine.Cell{Character: ' ', Background: engine.RGB(8, 12, 20)})
-
-	w, h := fb.Width(), fb.Height()
-	const boxHeight = 16
 	status := g.startCountdown.Status(time.Now())
-	layout := gamestart.LayoutStartScreen(h, boxHeight, status)
-	gamestart.DrawWarning(fb, status, layout)
-	y := layout.ContentY + 2
-
-	centerText(fb, y, "S H A R P S H O O T E R", engine.RGB(255, 220, 120))
-	centerText(fb, y+2, "a 60-second cardboard range", engine.RGB(160, 170, 190))
-
-	lines := []string{
-		"WASD move   ·   mouse or arrows aim",
-		"SPACE / left click shoot   ·   ESC quit",
-		"",
-		"Cardboard pops up. Hit it before it drops.",
-		"Fast hits and streaks score more.",
-		fmt.Sprintf("%d missed shots ends the round.", maxMisses),
-		"",
-		"Press ENTER to start",
-	}
-	for i, line := range lines {
-		centerText(fb, y+4+i, line, engine.RGB(210, 215, 225))
-	}
-
-	bx := (w - 46) / 2
-	if bx < 0 {
-		bx = 0
-	}
-	fb.DrawBox(bx, layout.ContentY, 46, boxHeight, engine.RGB(40, 55, 80))
+	templateglonk.Start(fb, gametemplate.StartScreen{
+		Game:         gametemplate.GameInfo{Name: "S H A R P S H O O T E R", Description: "a 60-second cardboard range"},
+		Instructions: []string{"Cardboard pops up. Hit it before it drops.", "Fast hits and streaks score more.", fmt.Sprintf("%d missed shots ends the round.", maxMisses)},
+		Controls: []gametemplate.Control{
+			{Keys: []string{"WASD"}, Action: "move"},
+			{Keys: []string{"mouse/arrows"}, Action: "aim"},
+			{Keys: []string{"SPACE/left click"}, Action: "shoot"},
+		},
+	}, nil, status)
 }
 
 func (g *game) drawOver(fb *engine.FrameBuffer) {
-	w, h := fb.Width(), fb.Height()
-	bw, bh := 44, 14
-	bx := (w - bw) / 2
-	if bx < 0 {
-		bx = 0
-	}
-	by := (h - bh) / 2
-	if by < 0 {
-		by = 0
-	}
-
-	fillRect(fb, bx, by, bw, bh,
-		engine.Cell{Character: ' ', Background: engine.RGB(10, 14, 22)})
-	fb.DrawBox(bx, by, bw, bh, engine.RGB(60, 80, 110))
-
 	title := "TIME UP"
-	titleColor := engine.RGB(255, 220, 120)
 	if g.endReason == "misses" {
 		title = "OUT OF MISSES"
-		titleColor = engine.RGB(255, 100, 100)
 	}
-	centerTextIn(fb, bx, bw, by+2, title, titleColor)
-	centerTextIn(fb, bx, bw, by+4, fmt.Sprintf("SCORE  %d", g.score), engine.RGB(255, 255, 255))
-
 	acc := 0.0
 	if g.shots > 0 {
 		acc = float64(g.hits) / float64(g.shots) * 100
 	}
-	centerTextIn(fb, bx, bw, by+5,
-		fmt.Sprintf("ACCURACY  %.0f%%", acc), engine.RGB(180, 190, 205))
-	centerTextIn(fb, bx, bw, by+6,
-		fmt.Sprintf("BEST STREAK  %d", g.bestStreak), engine.RGB(120, 220, 255))
-
 	avg := 0.0
 	if g.reactionCount > 0 {
 		avg = g.totalReaction / float64(g.reactionCount)
 	}
-	centerTextIn(fb, bx, bw, by+7,
-		fmt.Sprintf("AVG REACTION  %.2fs", avg), engine.RGB(180, 190, 205))
-
-	centerTextIn(fb, bx, bw, by+8,
-		fmt.Sprintf("MISSES  %d/%d", g.misses, maxMisses),
-		engine.RGB(200, 100, 100))
-
-	centerTextIn(fb, bx, bw, by+10,
-		"R restart   ·   ESC quit", engine.RGB(230, 235, 245))
+	templateglonk.Result(fb, gametemplate.ResultScreen{
+		Title:       title,
+		Description: "Round complete",
+		Score:       &gametemplate.ScoreSummary{Value: g.score},
+		Statistics: []gametemplate.Statistic{
+			{Label: "ACCURACY", Value: fmt.Sprintf("%.0f%%", acc)},
+			{Label: "BEST STREAK", Value: strconv.Itoa(g.bestStreak)},
+			{Label: "AVG REACTION", Value: fmt.Sprintf("%.2fs", avg)},
+			{Label: "MISSES", Value: fmt.Sprintf("%d/%d", g.misses, maxMisses)},
+		},
+	})
 }
 
 func main() {

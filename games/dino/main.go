@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/shubhom/arcadeTTY/internal/gamestart"
+	"github.com/shubhom/arcadeTTY/internal/gametemplate"
+	templateglonk "github.com/shubhom/arcadeTTY/internal/gametemplate/glonk"
 
 	"glonk.dev/engine"
 	"glonk.dev/geometry"
@@ -930,22 +932,22 @@ func (g *game) drawWorld(fb *engine.FrameBuffer) {
 
 	// HUD.
 	score := int(g.distance / 10)
-	fillRect(fb, 0, 0, 34, 4, engine.Cell{Character: ' ', Background: colSurface})
-	fb.DrawText(1, 0, fmt.Sprintf(" DISTANCE  %d", score), colWarning)
+	stats := []gametemplate.Statistic{{Label: "DISTANCE", Value: strconv.Itoa(score)}}
 
 	if g.ctx != nil && len(g.ctx.TopScores) > 0 && score > 0 {
 		rank := computeRank(score, g.ctx.TopScores)
 		if rank > 0 {
-			fb.DrawText(1, 1, fmt.Sprintf(" RANK      #%d", rank), colSuccess)
+			stats = append(stats, gametemplate.Statistic{Label: "RANK", Value: fmt.Sprintf("#%d", rank)})
 		} else if len(g.ctx.TopScores) >= 10 {
 			target := g.ctx.TopScores[9].Score + 1
-			fb.DrawText(1, 1, fmt.Sprintf(" TARGET    %d", target), colPrimary)
+			stats = append(stats, gametemplate.Statistic{Label: "TARGET", Value: strconv.Itoa(target)})
 		}
 	}
 
-	if g.ctx != nil && g.ctx.UserBest > 0 {
-		fb.DrawText(1, 2, fmt.Sprintf(" YOUR BEST %d", g.ctx.UserBest), colMuted)
+	if g.ctx != nil {
+		stats = append(stats, gametemplate.Statistic{Label: "YOUR BEST", Value: strconv.Itoa(g.ctx.UserBest)})
 	}
+	templateglonk.HUD(fb, 0, 0, gametemplate.HUD{Statistics: stats})
 
 	// Milestone flash.
 	if g.milestoneFlash > 0 && g.milestoneText != "" {
@@ -953,59 +955,26 @@ func (g *game) drawWorld(fb *engine.FrameBuffer) {
 	}
 
 	// Controls hint.
-	fb.DrawText(1, fb.Height()-2, " SPACE/↑ jump · ↓ duck · ESC back to arcade", colMuted)
+	templateglonk.ControlsFooter(fb, []gametemplate.Control{
+		{Keys: []string{"SPACE/↑"}, Action: "jump"},
+		{Keys: []string{"↓"}, Action: "duck"},
+	})
 }
 
 func (g *game) drawStart(fb *engine.FrameBuffer) {
-	fillRect(fb, 0, 0, fb.Width(), fb.Height(),
-		engine.Cell{Character: ' ', Background: engine.RGB(8, 12, 20)})
-
-	// Include the leaderboard and personal-best rows in the centered block.
-	contentRows := 11
-	if g.ctx != nil && len(g.ctx.TopScores) > 0 {
-		contentRows += min(len(g.ctx.TopScores), 10) + 5
-		if g.ctx.UserBest > 0 {
-			contentRows++
-		}
-	} else if g.ctx != nil {
-		contentRows += 2
-	}
 	status := g.startCountdown.Status(time.Now())
-	layout := gamestart.LayoutStartScreen(fb.Height(), contentRows, status)
-	gamestart.DrawWarning(fb, status, layout)
-	y := layout.ContentY
-
-	centerText(fb, y, " ▄▀█ █▀█ █▀▀ ▄▀█ █▀▄ █▀▀", colPrimary)
-	y++
-	centerText(fb, y, " █▀█ █▀▄ █▄▄ █▀█ █▄▀ ██▄", colPrimary)
-	y += 2
-
-	centerText(fb, y, "D I N O   R U N", colWarning)
-	y++
-	centerText(fb, y, "endless cardboard desert", colMuted)
-	y += 2
-
-	if g.ctx != nil && len(g.ctx.TopScores) > 0 {
-		y = g.drawLeaderboard(fb, y)
-		y++
-		if g.ctx.UserBest > 0 {
-			centerText(fb, y, fmt.Sprintf("Your best: %d", g.ctx.UserBest), colBody)
-			y++
+	var context *gametemplate.StartContext
+	if g.ctx != nil {
+		context = &gametemplate.StartContext{Player: g.ctx.User, PersonalBest: &g.ctx.UserBest}
+		for _, score := range g.ctx.TopScores {
+			context.Leaderboard = append(context.Leaderboard, gametemplate.LeaderboardEntry{Username: score.Username, Score: score.Score})
 		}
-		y++
-	} else if g.ctx != nil {
-		centerText(fb, y, "No scores yet — be the first!", colMuted)
-		y += 2
 	}
-
-	centerText(fb, y, "SPACE / ↑ jump   ·   ↓ duck", colBody)
-	y++
-	centerText(fb, y, "dodge high birds (duck) and low birds (jump)", colMuted)
-	y++
-	centerText(fb, y, "ESC back to arcade", colBody)
-	y += 2
-
-	centerText(fb, y, "Press ENTER to start", colSuccess)
+	templateglonk.Start(fb, gametemplate.StartScreen{
+		Game:         gametemplate.GameInfo{Name: "D I N O   R U N", Description: "endless cardboard desert"},
+		Instructions: []string{"dodge high birds (duck) and low birds (jump)"},
+		Controls:     []gametemplate.Control{{Keys: []string{"SPACE/↑"}, Action: "jump"}, {Keys: []string{"↓"}, Action: "duck"}},
+	}, context, status)
 }
 
 func (g *game) drawLeaderboard(fb *engine.FrameBuffer, startY int) int {
@@ -1050,52 +1019,24 @@ func (g *game) drawLeaderboard(fb *engine.FrameBuffer, startY int) int {
 }
 
 func (g *game) drawOver(fb *engine.FrameBuffer) {
-	h := fb.Height()
-	bw, bh := 54, 13
-	bx := (fb.Width() - bw) / 2
-	if bx < 0 {
-		bx = 0
-	}
-	by := (h - bh) / 2
-	if by < 0 {
-		by = 0
-	}
-
-	fillRect(fb, bx, by, bw, bh,
-		engine.Cell{Character: ' ', Background: colSurface})
-	fb.DrawBox(bx, by, bw, bh, colPrimary)
-
-	y := by + 1
-
-	centerTextIn(fb, bx, bw, y, "GAME OVER", colError)
-	y++
-	centerTextIn(fb, bx, bw, y, fmt.Sprintf("%d", g.lastScore), colWarning)
-	y++
-
-	switch {
-	case g.lastNewPB && g.lastRank > 0:
-		centerTextIn(fb, bx, bw, y, "★ NEW PERSONAL BEST ★", colGold)
-		y++
-		centerTextIn(fb, bx, bw, y, fmt.Sprintf("RANK #%d · TOP 10", g.lastRank), colSuccess)
-		y++
-	case g.lastNewPB:
-		centerTextIn(fb, bx, bw, y, "NEW PERSONAL BEST", colSuccess)
-		y++
-	case g.lastRank > 0:
-		centerTextIn(fb, bx, bw, y, fmt.Sprintf("RANK #%d · TOP 10", g.lastRank), colSuccess)
-		y++
-	}
-
-	y++
 	best := 0
 	if g.ctx != nil {
 		best = g.ctx.UserBest
 	}
-	centerTextIn(fb, bx, bw, y,
-		fmt.Sprintf("Distance %d · Best %d", g.lastScore, best), colMuted)
+	templateglonk.Result(fb, gametemplate.ResultScreen{
+		Title:       "GAME OVER",
+		Description: "Hit an obstacle",
+		Score: &gametemplate.ScoreSummary{
+			Value: g.lastScore, PersonalBest: &best, EstimatedRank: optionalRank(g.lastRank), NewBest: g.lastNewPB,
+		},
+	})
+}
 
-	centerTextIn(fb, bx, bw, by+bh-2,
-		"R retry  ·  ESC back to arcade", colBright)
+func optionalRank(rank int) *int {
+	if rank == 0 {
+		return nil
+	}
+	return &rank
 }
 
 func main() {

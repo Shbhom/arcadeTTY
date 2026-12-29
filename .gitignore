@@ -2,3 +2,5 @@
 .ssh/
 bin/
 *.db*
+AGENTS.md
+docs/testing*
